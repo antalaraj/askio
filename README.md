@@ -1,302 +1,384 @@
-# Askio – AI Chat Assistant
+# Askio – Tool-Enabled AI Chat Assistant
 
 > **Your AI. Your Answers. Askio.**
 
-**Askio** is a modern, lightweight, and responsive AI chat application that enables users to communicate with an intelligent AI assistant powered by the **Groq API** and state-of-the-art models.
+Askio is a full-stack AI assistant that combines large language model reasoning with practical tools. Instead of relying only on a model's built-in knowledge, Askio can search the web, calculate expressions, execute Python snippets, read public webpages, retrieve current weather, and analyze uploaded documents.
 
-Built with a **React.js + Vite** frontend styled with **Tailwind CSS**, and backed by a robust **Python Flask** API, Askio delivers instantaneous, context-aware responses with full conversation persistence, collapsible sidebar history, and comprehensive error handling.
+Built with **React, Vite, Tailwind CSS, Python, Flask, and the Groq API**, Askio provides a responsive conversational interface with multi-conversation history, document uploads, source links, and helpful chat controls.
 
----
+## 🚀 Live Demo
 
-## 🌟 Key Features
+**Try Askio:** [https://askio-ai.onrender.com/](https://askio-ai.onrender.com/)
 
-1. **Intelligent Conversational AI**:
-   - Direct integration with the high-speed Groq API.
-   - Dynamic model support via `GROQ_MODEL` (default: `llama-3.3-70b-versatile` or `llama-3.1-8b-instant`).
-   - Context-aware conversation history management with token-safe truncation.
-
-2. **Multi-Conversation Management & Persistence**:
-   - ChatGPT & Gemini style collapsible sidebar with full conversation history.
-   - Preserves previous conversations when starting a **New Chat** (never silently deletes past chats).
-   - Automatic conversation title generation from the first user prompt.
-   - Relative date grouping: **Today**, **Yesterday**, **Previous 7 Days**, and **Older**.
-   - Conversation management: switch, rename, and delete with safety confirmation dialogs.
-   - Seamless legacy migration from single-chat storage to multi-conversation format (`askanything_conversations_v1`).
-   - Self-healing storage parser that filters corrupted payloads and temporary states.
-
-3. **Robust Loading & Error Handling**:
-   - Animated typing indicator (`Askio is thinking...`).
-   - Granular status handling: Groq rate limits (429), authentication/key errors (401/500), API timeouts (504), network disconnects (503), and input validation (400).
-   - One-click **Retry** functionality for failed requests without duplicating user messages.
-
-4. **Premium SaaS UI/UX Design**:
-   - Clean, minimal, professional aesthetic with Plus Jakarta Sans typography.
-   - Distinct message bubbles: user messages in vibrant blue on the right, assistant responses in crisp white cards with subtle borders on the left.
-   - Welcome screen with clickable prompt suggestions:
-     - *"Explain artificial intelligence in simple terms."*
-     - *"Give me five productive habits for students."*
-     - *"Write a professional email for a job application."*
-   - Copy-to-clipboard button with visual feedback for AI responses.
-   - Formatted timestamps for every message.
-   - Expanding multiline composer: `Enter` to send, `Shift + Enter` for new lines.
-
-5. **100% Responsive Design**:
-   - Flawless experience across mobile (375px+), tablet (768px+), and wide desktop (1440px+) viewports.
-   - Sticky header and bottom composer with mobile keyboard accommodation.
+**Source code:** [https://github.com/antalaraj/askio](https://github.com/antalaraj/askio)
 
 ---
 
-## 🛠️ Technology Stack
+## ✨ Features
 
-### Frontend
-- **Framework**: React.js 18
-- **Bundler & Dev Server**: Vite 6
-- **Styling**: Tailwind CSS v4 (`@tailwindcss/vite`)
-- **Icons**: Lucide React
-- **Typography**: Plus Jakarta Sans (Google Fonts)
-- **API Client**: Native Fetch API with `AbortController` timeouts
+### AI chat and tool orchestration
+- Groq-powered conversational assistant with configurable model selection through `GROQ_MODEL`.
+- LLM function/tool calling with a controlled multi-step execution loop (up to five tool iterations).
+- Tool selection for live information, calculations, Python execution, webpage reading, weather, and date/time.
+- Conversation context preparation with message-length and history limits.
+- Tool usage indicators and source links in assistant responses.
 
-### Backend
-- **Runtime**: Python 3.11+
-- **Web Framework**: Flask 3
-- **CORS Management**: Flask-CORS
-- **AI Provider**: Official Groq Python SDK (`groq`)
-- **Configuration**: `python-dotenv`
-- **WSGI Production Server**: Gunicorn
+### Available tools
+
+| Tool | What it does |
+|---|---|
+| Web search | Searches using Tavily when configured, with DuckDuckGo, Google News RSS, and Wikipedia fallbacks. |
+| Calculator | Evaluates arithmetic, percentages, powers, trigonometry, logarithms, and selected statistical functions using a restricted Python AST evaluator. |
+| Python execution | Runs submitted Python code in a time-limited subprocess with basic AST restrictions. |
+| Webpage reader | Retrieves and extracts readable text from public HTTP/HTTPS webpages, with URL validation intended to reduce SSRF risks. |
+| Weather | Retrieves current weather from Open-Meteo using a city or available browser coordinates, with IP-based location fallback. |
+| Date and time | Provides local date/time context supplied by the browser and UTC timestamp information. |
+| Document analysis | Extracts text from supported uploads and supplies it as context to the assistant. |
+
+### Chat experience
+- Create, switch, rename, and delete conversations.
+- Automatically generate a conversation title from the first user message.
+- Store conversation history in browser LocalStorage, with migration from the earlier single-chat storage format.
+- Edit user messages and regenerate assistant responses.
+- Stop an in-progress request, retry failed requests, and copy messages or code.
+- Render Markdown, GitHub Flavored Markdown, code blocks, and mathematical notation.
+- Display source links and tools used for assistant responses.
+- Read assistant responses aloud using browser text-to-speech.
+- Export conversations as Markdown.
+- Dark and light themes, responsive layout, and drag-and-drop document upload.
+
+### Document upload
+Supported formats:
+- PDF
+- TXT
+- Markdown (`.md`)
+- CSV
+- JSON
+
+The backend accepts files up to **5 MB** and extracts up to **15,000 characters** of text for assistant context. The application also enforces a **6 MB** overall HTTP request limit.
+
+> **Document handling note:** Askio currently uses extracted document text as prompt context. It does not implement a persistent vector database or embedding-based retrieval pipeline.
 
 ---
 
-## 🏛️ Project Architecture
+## 🧰 Technology Stack
 
+| Layer | Technologies |
+|---|---|
+| Frontend | React 18, Vite 6, JavaScript |
+| Styling | Tailwind CSS 4 |
+| Icons | Lucide React |
+| Markdown and math | React Markdown, remark-gfm, remark-math, KaTeX, rehype-katex |
+| Backend | Python 3.11+, Flask 3 |
+| AI integration | Groq Python SDK |
+| Search | Tavily (optional), DuckDuckGo, Google News RSS, Wikipedia |
+| HTTP and extraction | HTTPX, BeautifulSoup |
+| PDF processing | pypdf |
+| Weather | Open-Meteo |
+| Production server | Gunicorn |
+| Deployment configuration | Render Blueprint |
+
+---
+
+## 🏗️ Architecture
+
+At a high level, requests follow this flow:
+
+```text
+User
+  |
+  v
+React + Vite frontend
+  |
+  | HTTP / JSON
+  v
+Flask API
+  |
+  v
+Groq LLM + tool-calling loop
+  |
+  +--> Web search
+  +--> Calculator
+  +--> Python subprocess
+  +--> Public webpage reader
+  +--> Weather / date-time
+  +--> Uploaded document context
+  |
+  v
+Assistant response + sources + tools used
+  |
+  v
+React chat interface
 ```
+
+### Repository structure
+
+```text
 askio/
-│
 ├── frontend/
 │   ├── public/
-│   │   └── logo.svg
-│   ├── src/
-│   │   ├── assets/
-│   │   │   └── logo.svg
-│   │   ├── components/
-│   │   │   ├── Sidebar.jsx              # Collapsible conversation sidebar with date groups
-│   │   │   ├── ConversationItem.jsx     # Individual chat entry with active highlight & menu
-│   │   │   ├── ConversationMenu.jsx     # Three-dot dropdown (Rename / Delete)
-│   │   │   ├── RenameDialog.jsx         # Modal to rename conversation title
-│   │   │   ├── DeleteConfirmation.jsx   # Safety dialog confirming conversation deletion
-│   │   │   ├── ChatHeader.jsx           # Sticky header with sidebar toggle, status & New Chat
-│   │   │   ├── ChatMessage.jsx          # Message bubble with avatars, markdown & copy action
-│   │   │   ├── ChatInput.jsx            # Multiline auto-expanding message composer
-│   │   │   ├── TypingIndicator.jsx      # Animated 3-dot thinking state
-│   │   │   ├── WelcomeScreen.jsx        # Hero welcome state & suggested prompts
-│   │   │   └── ErrorMessage.jsx         # Alert banner with Retry and Dismiss buttons
-│   │   ├── hooks/
-│   │   │   ├── useConversations.js      # Multi-conversation management and persistence hook
-│   │   │   └── useChat.js               # Active conversation chat and API orchestration hook
-│   │   ├── services/
-│   │   │   └── chatService.js           # Fetch client, timeout handling, error normalization
-│   │   ├── utils/
-│   │   │   ├── conversationUtils.js     # Title generation, date grouping & ID generator
-│   │   │   └── storage.js               # Multi-conversation LocalStorage CRUD & migration
-│   │   ├── App.jsx                      # Root UI composition with sidebar layout
-│   │   ├── main.jsx                     # React root entry
-│   │   └── index.css                    # Tailwind CSS v4 setup & custom animations
-│   ├── .env.example
-│   ├── package.json
-│   └── vite.config.js
+│   └── src/
+│       ├── assets/
+│       ├── components/
+│       │   ├── ChatHeader.jsx
+│       │   ├── ChatInput.jsx
+│       │   ├── ChatMessage.jsx
+│       │   ├── Sidebar.jsx
+│       │   ├── TypingIndicator.jsx
+│       │   ├── WelcomeScreen.jsx
+│       │   └── ...
+│       ├── hooks/
+│       │   ├── useChat.js
+│       │   ├── useConversations.js
+│       │   └── useTheme.js
+│       ├── services/
+│       │   └── chatService.js
+│       ├── utils/
+│       │   ├── conversationUtils.js
+│       │   ├── location.js
+│       │   └── storage.js
+│       ├── App.jsx
+│       ├── main.jsx
+│       └── index.css
 │
 ├── backend/
-│   ├── app.py                       # Flask routes (/api/health, /api/chat, /api/upload)
-│   ├── requirements.txt             # Pinned backend dependencies
-│   ├── .env.example
 │   ├── services/
-│   │   ├── __init__.py
-│   │   ├── groq_service.py          # Groq tool-calling agent loop & orchestration
-│   │   ├── search_service.py        # Real-time web search (Tavily / DuckDuckGo)
-│   │   ├── calculator_service.py    # Safe AST-based math & statistics evaluator
-│   │   ├── code_executor_service.py # Isolated Python subprocess sandbox
-│   │   ├── url_service.py           # SSRF-protected webpage reader
-│   │   ├── document_service.py      # PDF, TXT, MD, CSV, JSON text extractor
-│   │   └── weather_service.py       # Live Open-Meteo weather & geolocation
-│   └── tests/
-│       └── test_api.py              # Unit & mock test suite
+│   │   ├── calculator_service.py
+│   │   ├── code_executor_service.py
+│   │   ├── document_service.py
+│   │   ├── groq_service.py
+│   │   ├── search_service.py
+│   │   ├── url_service.py
+│   │   └── weather_service.py
+│   ├── tests/
+│   │   └── test_api.py
+│   ├── app.py
+│   ├── requirements.txt
+│   └── .env.example
 │
-├── .gitignore
-├── README.md
-└── render.yaml                      # Render Blueprint specification
+├── render.yaml
+└── README.md
 ```
 
 ---
 
 ## ⚙️ Environment Variables
 
-### Backend (`backend/.env`)
-| Variable | Description | Default / Example |
-|---|---|---|
-| `GROQ_API_KEY` | Your official API key from [console.groq.com](https://console.groq.com) | `gsk_...` |
-| `GROQ_MODEL` | Supported Groq tool-capable model identifier | `qwen/qwen3.8-27b` |
-| `TAVILY_API_KEY` | *(Optional)* Tavily Search API key (falls back to DuckDuckGo) | `tvly-...` |
-| `WEATHER_API_KEY` | *(Optional)* Weather API key (Open-Meteo is used by default) | *(optional)* |
-| `PORT` | Local server port | `5000` |
-| `FRONTEND_URL` | Allowed CORS origin (comma-separated or `*`) | `http://localhost:5173` |
+### Backend — `backend/.env`
 
-### Frontend (`frontend/.env`)
-| Variable | Description | Default / Example |
+| Variable | Required | Description |
 |---|---|---|
-| `VITE_API_URL` | Base URL of the Flask backend API | `http://localhost:5000` |
+| `GROQ_API_KEY` | Yes | API key from [Groq Console](https://console.groq.com/). |
+| `GROQ_MODEL` | No | Groq model identifier. Defaults to `qwen/qwen3.8-27b` in the current backend configuration. |
+| `TAVILY_API_KEY` | No | Enables Tavily search; other search providers are used as fallbacks. |
+| `WEATHER_API_KEY` | No | Optional example setting; current weather retrieval uses Open-Meteo without requiring this key. |
+| `PORT` | No | Backend port; defaults to `5000`. |
+| `FRONTEND_URL` | No | Frontend origin configuration for CORS. |
+
+### Frontend — `frontend/.env`
+
+| Variable | Required | Description |
+|---|---|---|
+| `VITE_API_URL` | Yes for local setup | Base URL of the Flask backend, e.g. `http://localhost:5000`. |
+
+Use the supplied example files as starting points:
+
+```bash
+# From the repository root
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env
+```
+
+Add your own Groq API key to `backend/.env`. **Never commit real API keys or secrets.**
 
 ---
 
-## 🚀 Local Development Setup
+## 💻 Run Locally
 
 ### Prerequisites
-- **Node.js** (v18 or newer) & **npm**
-- **Python** (v3.11 or newer)
-- A free **Groq Cloud API Key** from [console.groq.com](https://console.groq.com)
+- Node.js 18 or newer and npm
+- Python 3.11 or newer
+- A Groq API key from [console.groq.com](https://console.groq.com)
 
----
+### 1. Clone the repository
 
-### Step 1: Clone the Repository
 ```bash
-git clone https://github.com/your-username/askio.git
+git clone https://github.com/antalaraj/askio.git
 cd askio
 ```
 
+### 2. Configure and start the backend
+
+```bash
+cd backend
+python -m venv venv
+```
+
+Activate the environment:
+
+**Windows PowerShell**
+```powershell
+.\venv\Scripts\Activate.ps1
+```
+
+**macOS / Linux**
+```bash
+source venv/bin/activate
+```
+
+Install dependencies and configure environment variables:
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+Set your key and model in `backend/.env`:
+
+```env
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=qwen/qwen3.8-27b
+PORT=5000
+FRONTEND_URL=http://localhost:5173,http://127.0.0.1:5173
+```
+
+Start Flask:
+
+```bash
+python app.py
+```
+
+The backend runs at `http://localhost:5000`. Check its status at:
+
+```text
+http://localhost:5000/api/health
+```
+
+### 3. Configure and start the frontend
+
+Open a second terminal from the repository root:
+
+```bash
+cd frontend
+npm install
+cp .env.example .env
+```
+
+Set `frontend/.env`:
+
+```env
+VITE_API_URL=http://localhost:5000
+```
+
+Start the Vite development server:
+
+```bash
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173).
+
 ---
 
-### Step 2: Backend Setup
-1. Navigate into the `backend/` directory:
-   ```bash
-   cd backend
-   ```
-2. Create and activate a Python virtual environment:
-   - On Windows:
-     ```powershell
-     python -m venv venv
-     venv\Scripts\activate
-     ```
-   - On macOS/Linux:
-     ```bash
-     python3 -m venv venv
-     source venv/bin/activate
-     ```
-3. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-4. Create your local `.env` file:
-   ```bash
-   cp .env.example .env
-   ```
-   Add your `GROQ_API_KEY`:
-   ```env
-   GROQ_API_KEY=gsk_your_actual_groq_api_key
-   GROQ_MODEL=llama-3.3-70b-versatile
-   PORT=5000
-   FRONTEND_URL=http://localhost:5173
-   ```
-5. Run the backend server:
-   ```bash
-   python app.py
-   ```
-   The API will be available at `http://localhost:5000`. You can verify by visiting `http://localhost:5000/api/health`.
+## 🔌 API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health` | Returns API health, configured model, Groq key status, and enabled tools. |
+| `POST` | `/api/chat` | Accepts conversation messages and optional client/document context; returns an assistant response. |
+| `POST` | `/api/upload` | Extracts text from a supported uploaded document. |
+
+### Example chat request
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Calculate 25% of 80000"
+    }
+  ],
+  "client_info": {
+    "timezone": "Asia/Kolkata"
+  }
+}
+```
+
+The chat response includes the assistant role and content, plus `sources` and `tools_used` when available.
 
 ---
 
-### Step 3: Frontend Setup
-1. Open a new terminal and navigate to `frontend/`:
-   ```bash
-   cd frontend
-   ```
-2. Install npm packages:
-   ```bash
-   npm install
-   ```
-3. Create your local `.env` file:
-   ```bash
-   cp .env.example .env
-   ```
-   Ensure it points to the Flask backend:
-   ```env
-   VITE_API_URL=http://localhost:5000
-   ```
-4. Start the Vite development server:
-   ```bash
-   npm run dev
-   ```
-5. Open your browser and navigate to `http://localhost:5173`.
+## 🧪 Testing
 
----
+### Backend tests
 
-## 🧪 Testing & Verification
+From the repository root:
 
-### Backend Automated Tests
-Execute the unit and mock test suite:
 ```bash
 cd backend
 python -m unittest tests/test_api.py
 ```
-This tests:
-- `GET /api/health` status and schema.
-- Rejection of malformed / non-JSON requests.
-- Rejection of empty messages and invalid roles.
-- Context truncation and system prompt injection.
-- Handling of missing `GROQ_API_KEY`.
-- Groq completion generation using mocks.
 
-### Frontend Production Build
-Validate that the production bundle builds without errors:
+The existing test suite covers API health and validation, message sanitization and history limits, missing-key handling, mocked Groq responses, calculator behavior, basic Python execution restrictions, URL protection, and text upload.
+
+### Frontend production build
+
 ```bash
 cd frontend
+npm install
 npm run build
 ```
 
 ---
 
-## ☁️ Deployment Guide (Render)
+## ☁️ Deployment (Render)
 
-This repository includes a pre-configured `render.yaml` Blueprint for seamless zero-downtime deployment on Render.
+The repository includes a `render.yaml` Blueprint describing two services:
 
-### Option A: Using the Render Blueprint (Recommended)
-1. Push this repository to GitHub.
-2. In the [Render Dashboard](https://dashboard.render.com), click **New +** → **Blueprint**.
-3. Connect your GitHub repository. Render will automatically detect `render.yaml` and configure:
-   - **`askio-backend`**: Python Web Service running Gunicorn.
-   - **`askio-frontend`**: Static Site hosting the built React app.
-4. Set the `GROQ_API_KEY` environment variable in the `askio-backend` service settings.
-5. Deploy!
+- **Backend:** Python web service running Flask through Gunicorn.
+- **Frontend:** Static site built with Vite and served from `frontend/dist`.
 
-### Option B: Manual Setup on Render
+To deploy:
+1. Push the repository to GitHub.
+2. Open the [Render Dashboard](https://dashboard.render.com/).
+3. Create a new Blueprint and select this repository.
+4. Set `GROQ_API_KEY` in the backend service environment.
+5. Review the frontend API URL and backend CORS origin settings for your deployed service URLs.
+6. Deploy both services and verify the backend `/api/health` endpoint.
 
-#### 1. Backend Web Service
-- **Environment**: Python
-- **Root Directory**: `backend`
-- **Build Command**: `pip install -r requirements.txt`
-- **Start Command**: `gunicorn app:app`
-- **Environment Variables**:
-  - `PYTHON_VERSION`: `3.11.9`
-  - `GROQ_API_KEY`: *(Your Groq API Key)*
-  - `GROQ_MODEL`: `llama-3.3-70b-versatile`
-  - `FRONTEND_URL`: `https://your-frontend-service.onrender.com` (or `*`)
-
-#### 2. Frontend Static Site
-- **Environment**: Static Site
-- **Root Directory**: `frontend`
-- **Build Command**: `npm install && npm run build`
-- **Publish Directory**: `dist`
-- **Environment Variables**:
-  - `VITE_API_URL`: `https://your-backend-service.onrender.com`
+The live application link is **[https://askio-ai.onrender.com/](https://askio-ai.onrender.com/)**.
 
 ---
 
-## 🛡️ Security & Best Practices
+## 🔐 Security Notes
 
-- **API Key Protection**: `GROQ_API_KEY` is exclusively handled on the backend server and never exposed to the client browser.
-- **CORS Configuration**: Restricts API calls to approved frontend origins.
-- **Payload Sanitization**: User inputs are sanitized, capped in length, and restricted to valid roles (`system`, `user`, `assistant`).
-- **Context Truncation**: Safeguards against exceeding token limits and malicious context inflation.
-- **Safe Persistence**: Local storage only saves clean conversation turns and never stores sensitive secrets or failed states.
+- Keep `GROQ_API_KEY` on the backend; do not expose it through frontend environment variables.
+- Do not commit `.env` files, credentials, or private user data.
+- The backend applies request-size limits, input checks, basic per-IP in-memory rate limiting, and response security headers.
+- The webpage reader validates URLs to help block access to private and internal addresses.
+- The Python execution service uses AST restrictions and a time-limited subprocess. These controls are **not equivalent to a hardened operating-system or container sandbox**.
+- Before exposing the service to broader public usage, review CORS and trusted-origin handling, enforce trusted system prompts server-side, and isolate arbitrary code execution in a dedicated sandbox. Add authentication and centralized rate limiting for multi-user production deployments.
+
+---
+
+## 📌 Current Scope and Limitations
+
+- Conversation history is stored in browser LocalStorage; there is no account-based cloud synchronization in the current implementation.
+- Document analysis uses extracted text in the model context; persistent embeddings, vector search, and a full RAG pipeline are not currently implemented.
+- The assistant uses one primary LLM orchestration flow with tool calling; the repository does not implement a coordinated multi-agent framework.
+- Tool availability and model support depend on the configured Groq account and external services.
+- Live weather and search results depend on the availability of their respective providers.
 
 ---
 
 ## 📄 License
-MIT License. Created for the Askio – AI Chat Assistant assessment.
+
+No license file was verified as part of this README update. Please check the repository's current license before reusing or redistributing the project.
+
+---
+
+<p align="center">
+  Built with ❤️ by <a href="https://github.com/antalaraj">Raj Antala</a>
+  <br />
+  <a href="https://askio-ai.onrender.com/">Live Demo</a> · <a href="https://github.com/antalaraj/askio">GitHub Repository</a>
+</p>
