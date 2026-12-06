@@ -3,7 +3,15 @@ import logging
 from flask import Blueprint, current_app, g, jsonify, request
 
 from ai.groq.errors import MissingApiKeyError, normalize_groq_exception
-from core.errors import AskioError, RateLimitExceededError, ValidationError
+from core.errors import AskioError, NotFoundError, RateLimitExceededError, ValidationError
+from db.repositories import (
+    add_message_to_conversation,
+    create_conversation,
+    get_conversation_for_user,
+    record_provider_usage,
+)
+from db.session import session_scope
+from security.auth import require_csrf_if_authenticated
 from services.groq_service import generate_chat_response
 
 logger = logging.getLogger("Askio.chat")
@@ -30,9 +38,11 @@ def chat():
     """Synchronous chat completion endpoint using Groq tool orchestration."""
     client_ip = get_client_ip()
     request_id = getattr(g, "request_id", None)
+    current_user = getattr(g, "current_user", None)
 
     try:
         enforce_rate_limit(client_ip)
+        require_csrf_if_authenticated()
 
         if not request.is_json:
             raise ValidationError("Request body must be valid JSON.")
@@ -49,6 +59,13 @@ def chat():
         if not isinstance(latest_msg, dict) or not str(latest_msg.get("content", "")).strip():
             raise ValidationError("User message content cannot be empty.")
 
+        conv_id = data.get("conversation_id")
+        session_factory = current_app.extensions.get("db_session_factory")
+        if current_user and conv_id and session_factory:
+            with session_scope(session_factory) as db:
+                if not get_conversation_for_user(db, current_user.id, str(conv_id)):
+                    raise NotFoundError("Conversation not found.")
+
         client_info = data.get("client_info", {})
         if not isinstance(client_info, dict):
             client_info = {}
@@ -59,6 +76,47 @@ def chat():
             document_context = None
 
         response_payload, status_code = generate_chat_response(messages, client_info, document_context)
+
+        if session_factory:
+            usage = response_payload.get("usage") or {}
+            with session_scope(session_factory) as db:
+                if current_user:
+                    conv = (
+                        get_conversation_for_user(db, current_user.id, str(conv_id))
+                        if conv_id
+                        else create_conversation(
+                            db,
+                            current_user.id,
+                            title=str(latest_msg.get("content", ""))[:60],
+                        )
+                    )
+                    if conv:
+                        add_message_to_conversation(
+                            db, conv, "user", str(latest_msg.get("content", "")).strip()
+                        )
+                        add_message_to_conversation(
+                            db,
+                            conv,
+                            "assistant",
+                            response_payload.get("content", ""),
+                            tools_used=response_payload.get("tools_used"),
+                            sources=response_payload.get("sources"),
+                            document_citations=response_payload.get("document_citations"),
+                            model_used=response_payload.get("model"),
+                            status="complete",
+                        )
+                        response_payload["conversation_id"] = conv.id
+
+                record_provider_usage(
+                    db,
+                    user_id=current_user.id if current_user else None,
+                    model=str(response_payload.get("model", "unknown")),
+                    prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                    completion_tokens=int(usage.get("completion_tokens", 0)),
+                    total_tokens=int(usage.get("total_tokens", 0)),
+                    status="success",
+                )
+
         return jsonify(response_payload), status_code
 
     except AskioError as e:

@@ -9,11 +9,16 @@ from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 
 from core.config import load_settings
+from core.errors import AskioError
 from core.logging_config import configure_logging
 from core.rate_limiter import SlidingWindowRateLimiter
+from db.session import build_engine, create_session_factory, init_db_schema
+from routes.auth import auth_bp
 from routes.chat import chat_bp
+from routes.conversations import conversations_bp
 from routes.documents import documents_bp
 from routes.health import health_bp
+from security.auth import load_current_auth_context
 
 load_dotenv()
 configure_logging()
@@ -43,6 +48,13 @@ def create_app(test_config: dict | None = None) -> Flask:
     )
     flask_app.extensions["rate_limiter"] = limiter
 
+    db_url = flask_app.config.get("DATABASE_URL") or settings.database_url
+    engine = build_engine(db_url)
+    session_factory = create_session_factory(engine)
+    init_db_schema(engine)
+    flask_app.extensions["db_engine"] = engine
+    flask_app.extensions["db_session_factory"] = session_factory
+
     CORS(
         flask_app,
         resources={
@@ -64,6 +76,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         else:
             g.request_id = uuid.uuid4().hex[:16]
         g.request_started_at = time.perf_counter()
+        load_current_auth_context()
 
     @flask_app.after_request
     def add_security_headers(response):
@@ -74,6 +87,10 @@ def create_app(test_config: dict | None = None) -> Flask:
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    @flask_app.errorhandler(AskioError)
+    def handle_askio_error(err: AskioError):
+        return jsonify(err.to_dict(request_id=getattr(g, "request_id", None))), err.status_code
 
     @flask_app.errorhandler(413)
     def handle_payload_too_large(_err):
@@ -106,6 +123,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         ), 405
 
     flask_app.register_blueprint(health_bp)
+    flask_app.register_blueprint(auth_bp)
+    flask_app.register_blueprint(conversations_bp)
     flask_app.register_blueprint(chat_bp)
     flask_app.register_blueprint(documents_bp)
 

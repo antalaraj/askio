@@ -35,6 +35,14 @@ wheels/
 .env.test.local
 .env.production.local
 
+# Local SQLite databases & pytest/mypy/ruff caches
+*.db
+*.sqlite
+*.sqlite3
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
 # Logs
 npm-debug.log*
 yarn-debug.log*
