@@ -24,8 +24,33 @@ def build_user_context_block(client_info: dict[str, Any] | None) -> str:
     if client_info.get("timezone"):
         parts.append(f"User Timezone: {str(client_info.get('timezone'))[:80]}")
     loc = client_info.get("location")
-    if isinstance(loc, dict) and loc.get("city"):
-        parts.append(f"User City: {str(loc.get('city'))[:100]}")
+    if isinstance(loc, dict) and (loc.get("city") or loc.get("locality")):
+        city = str(loc.get("city") or "").strip()[:100]
+        locality = str(loc.get("locality") or "").strip()[:100]
+        subdistrict = str(loc.get("subdistrict") or "").strip()[:100]
+        district = str(loc.get("district") or "").strip()[:100]
+        state = str(loc.get("state") or "").strip()[:80]
+        country = str(loc.get("country") or "").strip()[:80]
+        source = str(loc.get("source") or "").strip()[:30]
+        confidence = str(loc.get("confidence") or "").strip()[:20]
+        status = str(loc.get("status") or "").strip()[:30]
+        # Privacy: pass city/region metadata to LLM context, never raw latitude/longitude
+        if city:
+            parts.append(f"User City: {city}")
+        if locality and locality.lower() != city.lower():
+            parts.append(f"User Locality: {locality}")
+        if subdistrict and subdistrict.lower() not in (city.lower(), locality.lower()):
+            parts.append(f"User Subdistrict: {subdistrict}")
+        if district and district.lower() != city.lower():
+            parts.append(f"User District: {district}")
+        if state or country:
+            region = ", ".join(p for p in (state, country) if p)
+            parts.append(f"User Region: {region}")
+        if source or status:
+            parts.append(
+                f"Location Source: {status or source}"
+                + (f" (confidence: {confidence})" if confidence else "")
+            )
     if not parts:
         return ""
     return "\n\n[USER CONTEXT]\n" + "\n".join(parts)

@@ -163,5 +163,79 @@ class AskioApiTestCase(unittest.TestCase):
         self.assertEqual(res_json.get("filename"), "report.txt")
         self.assertIn("42%", res_json.get("text", ""))
 
+    def test_location_endpoints(self):
+        """Test /api/location/search and /api/location/resolve endpoints."""
+        bad_search = self.client.get('/api/location/search?q=a')
+        self.assertEqual(bad_search.status_code, 400)
+
+        with patch(
+            'routes.health.search_city_locations',
+            return_value=[{"name": "Ahmedabad", "city": "Ahmedabad", "district": "Ahmedabad", "state": "Gujarat", "country": "India", "label": "Ahmedabad, Gujarat, India", "latitude": 23.0258, "longitude": 72.5873}],
+        ):
+            ok_search = self.client.get('/api/location/search?q=Ahmedabad')
+            self.assertEqual(ok_search.status_code, 200)
+            self.assertEqual(ok_search.get_json()["results"][0]["name"], "Ahmedabad")
+
+        bad_coords = self.client.get('/api/location/resolve?lat=999&lon=72')
+        self.assertEqual(bad_coords.status_code, 400)
+
+        with patch(
+            'routes.health.reverse_geocode_coords',
+            return_value={
+                "latitude": 22.96,
+                "longitude": 72.67,
+                "accuracy_m": 15000.0,
+                "locality": "Daskroi",
+                "city": "Ahmedabad",
+                "district": "Ahmedabad",
+                "state": "Gujarat",
+                "country": "India",
+                "source": "gps",
+                "status": "AUTO_DETECTED",
+            },
+        ):
+            ok_resolve = self.client.get('/api/location/resolve?lat=22.96&lon=72.67&accuracy_m=15000')
+            self.assertEqual(ok_resolve.status_code, 200)
+            body = ok_resolve.get_json()
+            self.assertEqual(body["city"], "Ahmedabad")
+            self.assertEqual(body["locality"], "Daskroi")
+            self.assertEqual(body["district"], "Ahmedabad")
+            self.assertEqual(body["source"], "gps")
+
+    def test_weather_uses_actual_coordinates_when_display_city_normalized(self):
+        """Ensure weather tool fetches forecast for actual coordinates even when city label matches normalized city."""
+        from ai.groq.tool_orchestrator import execute_tool_safely
+
+        with (
+            patch('ai.groq.tool_orchestrator.get_weather_by_coords', return_value="LIVE_COORDS_OK") as mock_coords,
+            patch('ai.groq.tool_orchestrator.get_weather_by_city', return_value="CITY_CENTER") as mock_city,
+        ):
+            out = execute_tool_safely(
+                "get_weather",
+                {"location": "Ahmedabad"},
+                client_info={
+                    "location": {
+                        "latitude": 22.9612,
+                        "longitude": 72.6745,
+                        "locality": "Daskroi",
+                        "city": "Ahmedabad",
+                        "district": "Ahmedabad",
+                        "state": "Gujarat",
+                        "country": "India",
+                        "accuracy_m": 12000,
+                        "source": "gps",
+                    }
+                },
+                collected_sources=[],
+            )
+            self.assertEqual(out, "LIVE_COORDS_OK")
+            mock_coords.assert_called_once_with(
+                22.9612,
+                72.6745,
+                "Ahmedabad, Gujarat",
+                source_note="approximate browser geolocation (~12.0 km uncertainty radius)",
+            )
+            mock_city.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()

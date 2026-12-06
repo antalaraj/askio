@@ -8,7 +8,12 @@ from services.calculator_service import calculate_expression
 from services.code_executor_service import execute_python_code, is_python_execution_enabled
 from services.search_service import web_search
 from services.url_service import fetch_webpage
-from services.weather_service import get_ip_fallback_location, get_weather_by_city, get_weather_by_coords
+from services.weather_service import (
+    format_location_source_note,
+    get_ip_fallback_location,
+    get_weather_by_city,
+    get_weather_by_coords,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +149,14 @@ def execute_tool_safely(
 
         if name == "web_search":
             query = str(args.get("query", "")).strip()[:500]
+            # Add city/region-level context ONLY for explicit local queries (never send raw coords)
+            if re.search(r"\b(near me|nearby|around me|in my city|my area)\b", query, re.IGNORECASE):
+                loc = (client_info or {}).get("location") or {}
+                city_ctx = str(loc.get("city") or loc.get("locality") or "").strip()
+                state_ctx = str(loc.get("state") or "").strip()
+                if city_ctx and city_ctx.lower() not in query.lower():
+                    region_hint = ", ".join(p for p in (city_ctx, state_ctx) if p)
+                    query = f"{query} {region_hint}"[:500]
             res = web_search(query, max_results=5)
             for item in res.get("results", []):
                 if item.get("url"):
@@ -174,26 +187,58 @@ def execute_tool_safely(
         if name == "get_weather":
             loc_query = str(args.get("location") or "").strip()[:120]
             weather_text = None
+            loc = (client_info or {}).get("location") or {}
+            has_client_coords = loc.get("latitude") is not None and loc.get("longitude") is not None
+            generic_loc_terms = {"", "current", "local", "my location", "here", "default"}
+            known_local_labels = {
+                str(loc.get(field) or "").strip().lower()
+                for field in ("city", "locality", "subdistrict", "district")
+                if loc.get(field)
+            }
+            query_matches_client_location = (
+                loc_query.lower() in generic_loc_terms
+                or (has_client_coords and loc_query.lower() in known_local_labels)
+            )
+            source_note = format_location_source_note(loc)
 
-            if loc_query and loc_query.lower() not in ("current", "local", "my location", "here", "default"):
+            # Use actual client coordinates when querying user's own/current location
+            # even if the display city was resolved to the metro city while locality is distinct.
+            if has_client_coords and query_matches_client_location:
+                display_city = str(loc.get("city") or loc.get("locality") or "Current Location").strip()
+                display_state = str(loc.get("state") or "").strip()
+                display_label = ", ".join(p for p in (display_city, display_state) if p)
+                weather_text = get_weather_by_coords(
+                    float(loc["latitude"]),
+                    float(loc["longitude"]),
+                    display_label,
+                    source_note=source_note,
+                )
+
+            if not weather_text and loc_query and loc_query.lower() not in generic_loc_terms:
                 weather_text = get_weather_by_city(loc_query)
 
-            if not weather_text:
-                loc = (client_info or {}).get("location") or {}
-                if loc.get("latitude") is not None and loc.get("longitude") is not None:
-                    weather_text = get_weather_by_coords(
-                        float(loc["latitude"]),
-                        float(loc["longitude"]),
-                        loc.get("city") or "Current Location",
-                    )
+            if not weather_text and has_client_coords:
+                display_city = str(loc.get("city") or loc.get("locality") or "Current Location").strip()
+                display_state = str(loc.get("state") or "").strip()
+                display_label = ", ".join(p for p in (display_city, display_state) if p)
+                weather_text = get_weather_by_coords(
+                    float(loc["latitude"]),
+                    float(loc["longitude"]),
+                    display_label,
+                    source_note=source_note,
+                )
 
-            if not weather_text:
+            if not weather_text and not has_client_coords:
                 ip_loc = get_ip_fallback_location((client_info or {}).get("client_ip"))
-                if ip_loc and ip_loc.get("latitude") is not None:
+                if ip_loc and ip_loc.get("latitude") is not None and ip_loc.get("longitude") is not None:
+                    ip_display = ", ".join(
+                        p for p in (str(ip_loc.get("city") or "").strip(), str(ip_loc.get("country") or "").strip()) if p
+                    )
                     weather_text = get_weather_by_coords(
-                        ip_loc["latitude"],
-                        ip_loc["longitude"],
-                        ip_loc.get("city") or "Local Area",
+                        float(ip_loc["latitude"]),
+                        float(ip_loc["longitude"]),
+                        ip_display or "Local Area",
+                        source_note=format_location_source_note(ip_loc),
                     )
 
             if not weather_text and loc_query:

@@ -1,10 +1,19 @@
 import logging
 import re
 from typing import Any
+from urllib.parse import quote_plus
 
 import httpx
 
-logger = logging.getLogger(__name__)
+from services.location_service import (
+    _is_valid_coords,
+    get_ip_fallback_location,
+    resolve_location_from_providers,
+    reverse_geocode_coords,
+    search_city_locations,
+)
+
+logger = logging.getLogger("Askio.weather")
 
 # WMO Weather interpretation codes
 WMO_WEATHER_CODES = {
@@ -36,80 +45,32 @@ WMO_WEATHER_CODES = {
 
 WEATHER_KEYWORDS = re.compile(
     r"\b(weather|temperature|forecast|rain|raining|snow|snowing|sunny|cloudy|wind|windy|humidity|how cold|how hot|climate|temp|degrees)\b",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
 
-# Per-IP cache (capped at 256 entries) so multi-user deployments never leak locations
-_ip_location_cache: dict[str, dict[str, Any]] = {}
-
-def get_ip_fallback_location(client_ip: str | None = None) -> dict[str, Any] | None:
-    """Attempts to detect user's city and coordinates via IP address (supports X-Forwarded-For)."""
-    # Ignore private/loopback local IPs (let ip-api use server's public IP during local dev)
-    ip_key = (client_ip or "").strip()
-    is_local = not ip_key or ip_key in ("127.0.0.1", "::1", "localhost", "unknown") or ip_key.startswith(("10.", "192.168.", "172."))
-    lookup_key = "local" if is_local else ip_key
-
-    if lookup_key in _ip_location_cache:
-        return _ip_location_cache[lookup_key]
-
-    try:
-        endpoint = (
-            "http://ip-api.com/json/?fields=status,city,regionName,country,lat,lon"
-            if is_local
-            else f"http://ip-api.com/json/{ip_key}?fields=status,city,regionName,country,lat,lon"
-        )
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(endpoint)
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == "success":
-                    city = data.get("city", "")
-                    country = data.get("country", "")
-                    label = f"{city}, {country}" if country else city
-                    result = {
-                        "latitude": data.get("lat"),
-                        "longitude": data.get("lon"),
-                        "city": label
-                    }
-                    if len(_ip_location_cache) >= 256:
-                        _ip_location_cache.clear()
-                    _ip_location_cache[lookup_key] = result
-                    logger.info("Auto-detected client location via IP (%s): %s", lookup_key, label)
-                    return result
-    except Exception as e:
-        logger.warning("IP geolocation lookup failed: %s", str(e))
-
-    return None
 
 def extract_city_candidate(query: str) -> str | None:
-    """
-    Extracts city candidate from queries like:
-    - 'weather in ahmedabad'
-    - 'ahmedabad weather'
-    - 'how is the weather in tokyo'
-    - 'mumbai temperature'
-    - 'weather for new york'
-    """
+    """Extracts explicit city candidate from user weather queries."""
     cleaned = query.strip().rstrip("?.,!")
 
-    # Pattern 1: 'weather in/for/at/of <city>'
-    m = re.search(r"(?:weather|temperature|forecast|climate)\s+(?:in|for|at|of)\s+([a-zA-Z\s,]+?)(?:\s+(?:today|tomorrow|now|currently|\?|$)|$|\?|\.)", cleaned, re.IGNORECASE)
+    m = re.search(
+        r"(?:weather|temperature|forecast|climate)\s+(?:in|for|at|of)\s+([a-zA-Z\s,]+?)(?:\s+(?:today|tomorrow|now|currently|\?|$)|$|\?|\.)",
+        cleaned,
+        re.IGNORECASE,
+    )
     if m:
         return m.group(1).strip()
 
-    # Pattern 2: '<city> weather/temperature/forecast' (e.g. 'ahmedabad weather', 'paris forecast')
     m = re.search(r"^([a-zA-Z\s,]+?)\s+(?:weather|temperature|forecast|climate|temp)", cleaned, re.IGNORECASE)
     if m:
         candidate = m.group(1).strip()
-        # Ensure it's not a filler word like 'current', 'today', 'live'
         if candidate.lower() not in {"current", "today", "live", "local", "my", "the", "what is", "how is"}:
             return candidate
 
-    # Pattern 3: Strip non-city keywords if user typed something like 'ahmedabad weather today' or 'weather tokyo'
     stop_words = {
         "what", "is", "the", "current", "weather", "temperature", "forecast", "climate", "today",
         "now", "right", "like", "how", "hows", "in", "for", "at", "of", "tell", "me", "about",
-        "please", "can", "you", "check", "show", "temp", "give"
+        "please", "can", "you", "check", "show", "temp", "give",
     }
     words = re.findall(r"[a-zA-Z]+", cleaned.lower())
     filtered = [w for w in words if w not in stop_words]
@@ -118,8 +79,38 @@ def extract_city_candidate(query: str) -> str | None:
 
     return None
 
-def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current Location") -> str | None:
-    """Fetch current real-time weather from Open-Meteo for given coordinates."""
+
+def format_location_source_note(loc: dict[str, Any] | None) -> str:
+    """Return an honest source precision descriptor for weather responses."""
+    if not isinstance(loc, dict):
+        return ""
+    src = loc.get("source")
+    if src == "ip":
+        return "IP-based estimate (approximate location)"
+    if src == "manual":
+        return "user-selected city coordinates"
+    if src == "gps":
+        acc = loc.get("accuracy_m", loc.get("accuracy"))
+        if isinstance(acc, (int, float)):
+            if acc > 2000:
+                return f"approximate browser geolocation (~{round(acc / 1000, 1)} km uncertainty radius)"
+            if acc > 500:
+                return f"approximate browser geolocation (~{round(acc)} m uncertainty radius)"
+            return f"device/browser geolocation (~{round(acc)} m estimated uncertainty radius)"
+        return "device/browser geolocation coordinates"
+    return ""
+
+
+def get_weather_by_coords(
+    lat: float,
+    lon: float,
+    location_label: str = "Current Location",
+    source_note: str = "",
+) -> str | None:
+    """Fetch current real-time weather from Open-Meteo for actual latitude/longitude coordinates."""
+    if not _is_valid_coords(lat, lon):
+        return None
+    label = (location_label or "").strip() or "Current Location"
     url = (
         f"https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat}&longitude={lon}"
@@ -147,9 +138,11 @@ def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current
             code = current.get("weather_code", 0)
             condition = WMO_WEATHER_CODES.get(code, "Clear sky")
 
+            note_line = f"- Precision / Source: {source_note}\n" if source_note else ""
             return (
-                f"[LIVE REAL-TIME WEATHER DATA FOR {location_label.upper()}]\n"
-                f"- Location: {location_label}\n"
+                f"[LIVE REAL-TIME WEATHER DATA FOR {label.upper()}]\n"
+                f"- Location: {label}\n"
+                f"{note_line}"
                 f"- Condition: {condition}\n"
                 f"- Temperature: {temp_c}°C ({temp_f}°F)\n"
                 f"- Feels Like: {apparent_c}°C ({apparent_f}°F)\n"
@@ -158,19 +151,20 @@ def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current
                 f"- Precipitation: {precip} mm\n\n"
                 f"CRITICAL INSTRUCTION FOR ASKIO: You HAVE real-time data for this location right now. "
                 f"Directly present this live temperature, condition, humidity, and details accurately. "
-                f"DO NOT say you lack real-time data."
+                f"If Precision/Source says IP-based estimate or approximate, state that clearly and never claim 100% accuracy."
             )
     except Exception as e:
-        logger.warning("Error fetching weather for (%f, %f): %s", lat, lon, str(e))
+        logger.warning("Error fetching weather for '%s': %s", label, str(e))
         return None
 
+
 def get_weather_by_city(city_name: str) -> str | None:
-    """Geocode a city and fetch its current weather from Open-Meteo."""
-    cleaned = city_name.strip()
+    """Geocode an explicitly requested city and fetch its current weather from Open-Meteo."""
+    cleaned = (city_name or "").strip()
     if not cleaned or len(cleaned) < 2:
         return None
 
-    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={cleaned}&count=1"
+    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={quote_plus(cleaned)}&count=1&language=en"
     try:
         with httpx.Client(timeout=4.0) as client:
             resp = client.get(geo_url)
@@ -186,55 +180,85 @@ def get_weather_by_city(city_name: str) -> str | None:
             lon = top.get("longitude")
             name = top.get("name")
             country = top.get("country", "")
-            location_label = f"{name}, {country}" if country else name
+            location_label = f"{name}, {country}" if country else str(name or cleaned)
 
-            if lat is not None and lon is not None:
-                return get_weather_by_coords(lat, lon, location_label)
+            if _is_valid_coords(lat, lon):
+                return get_weather_by_coords(
+                    float(lat),
+                    float(lon),
+                    location_label,
+                    source_note="geocoded city coordinates",
+                )
     except Exception as e:
-        logger.warning("Error geocoding city '%s': %s", city_name, str(e))
+        logger.warning("Error geocoding city '%s': %s", city_name[:40], str(e))
         return None
 
     return None
 
+
 def detect_and_get_weather_context(user_text: str, client_info: dict[str, Any] | None = None) -> str | None:
     """
-    Detects if the user query asks about weather or conditions,
-    and fetches live real-time data using:
-    1. Extracted city name from query (e.g. 'ahmedabad weather', 'weather in tokyo')
-    2. Browser geolocation coordinates if granted
-    3. Auto-detected IP location fallback (e.g. Ahmedabad, India)
+    Detect weather queries and fetch live weather prioritizing:
+    1. Actual client coordinates when querying user's local weather or matching their resolved city
+    2. Explicit external city requested in query
+    3. HTTPS IP fallback (only when client coords unavailable)
     """
     if not user_text or not WEATHER_KEYWORDS.search(user_text):
         return None
 
-    # Step 1: Check if a city was mentioned in the query
-    city_candidate = extract_city_candidate(user_text)
-    if city_candidate:
-        logger.info("Detected city candidate in weather query: '%s'", city_candidate)
-        weather = get_weather_by_city(city_candidate)
-        if weather:
-            return weather
-
-    # Step 2: If no specific city (e.g. 'current weather', 'how hot is it'), check browser location
     client_info = client_info or {}
     location = client_info.get("location") or {}
     lat = location.get("latitude")
     lon = location.get("longitude")
-    city_label = location.get("city") or "Your Current Location"
+    has_coords = _is_valid_coords(lat, lon)
+    city_label = str(location.get("city") or "").strip()
+    known_local = {
+        str(location.get(k) or "").strip().lower()
+        for k in ("city", "locality", "subdistrict", "district")
+        if location.get(k)
+    }
 
-    if lat is not None and lon is not None:
-        try:
-            return get_weather_by_coords(float(lat), float(lon), city_label)
-        except (ValueError, TypeError):
-            pass
+    city_candidate = extract_city_candidate(user_text)
+    if city_candidate and (not has_coords or city_candidate.lower() not in known_local):
+        logger.info("Detected external city candidate in weather query: '%s'", city_candidate[:40])
+        weather = get_weather_by_city(city_candidate)
+        if weather:
+            return weather
 
-    # Step 3: Fallback to auto-detected IP location (seamless for user!)
+    if has_coords and lat is not None and lon is not None:
+        display = ", ".join(p for p in (city_label or str(location.get("locality") or "").strip(), str(location.get("state") or "").strip()) if p)
+        return get_weather_by_coords(
+            float(lat),
+            float(lon),
+            display or "Current Location",
+            source_note=format_location_source_note(location),
+        )
+
     ip_loc = get_ip_fallback_location(client_info.get("client_ip"))
-    if ip_loc:
-        ip_lat = ip_loc.get("latitude")
-        ip_lon = ip_loc.get("longitude")
-        ip_city = ip_loc.get("city") or "Your Local Area"
-        if ip_lat is not None and ip_lon is not None:
-            return get_weather_by_coords(ip_lat, ip_lon, ip_city)
+    if ip_loc and _is_valid_coords(ip_loc.get("latitude"), ip_loc.get("longitude")):
+        display = ", ".join(
+            p for p in (str(ip_loc.get("city") or "").strip(), str(ip_loc.get("country") or "").strip()) if p
+        )
+        return get_weather_by_coords(
+            float(ip_loc["latitude"]),
+            float(ip_loc["longitude"]),
+            display or "Local Area",
+            source_note=format_location_source_note(ip_loc),
+        )
 
     return None
+
+
+__all__ = [
+    "WEATHER_KEYWORDS",
+    "WMO_WEATHER_CODES",
+    "detect_and_get_weather_context",
+    "extract_city_candidate",
+    "format_location_source_note",
+    "get_ip_fallback_location",
+    "get_weather_by_city",
+    "get_weather_by_coords",
+    "resolve_location_from_providers",
+    "reverse_geocode_coords",
+    "search_city_locations",
+]

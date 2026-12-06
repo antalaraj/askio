@@ -173,6 +173,71 @@ def run_browser_qa():
         page.wait_for_selector("text=25% of 80,000 is 20,000 verified by Askio.", timeout=10000)
         page.screenshot(path="e2e-artifacts/desktop.png")
 
+        # Verify Location Settings popover: permission denial -> manual selection -> reload -> reset
+        page.route(
+            "**/api/location/search*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "results": [{
+                        "name": "Ahmedabad",
+                        "city": "Ahmedabad",
+                        "district": "Ahmedabad",
+                        "state": "Gujarat",
+                        "country": "India",
+                        "label": "Ahmedabad, Gujarat, India",
+                        "latitude": 23.0258,
+                        "longitude": 72.5873,
+                    }]
+                }),
+            ),
+        )
+        page.route(
+            "**/api/location/resolve*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=(
+                    json.dumps({
+                        "latitude": 23.0225,
+                        "longitude": 72.5714,
+                        "accuracy_m": 40,
+                        "locality": "Navrangpura",
+                        "city": "Ahmedabad",
+                        "district": "Ahmedabad",
+                        "state": "Gujarat",
+                        "country": "India",
+                        "source": "gps",
+                        "status": "AUTO_DETECTED",
+                        "accuracy_quality": "good",
+                        "geocoding_confidence": "high",
+                        "confidence": "high",
+                    })
+                    if "lat=" in route.request.url
+                    else json.dumps({"city": "", "source": "unavailable", "status": "LOCATION_UNAVAILABLE"})
+                ),
+            ),
+        )
+        # Permission denial / unavailable test
+        page.get_by_label("Manage location").click()
+        page.get_by_role("button", name="Auto-detect my location").click()
+        page.wait_for_selector("text=Location detection failed or was denied", timeout=8000)
+
+        # Manual city search & explicit confirmation
+        page.get_by_label("Search city").fill("Ahmedabad")
+        page.get_by_role("button", name="Search", exact=True).click()
+        page.get_by_text("Ahmedabad, Gujarat, India").click()
+        page.get_by_role("button", name="Confirm Ahmedabad").click()
+        page.wait_for_selector("button[aria-label='Manage location']:has-text('Ahmedabad')")
+
+        # Confirm manual selection persists across reload
+        page.reload(wait_until="networkidle")
+        page.get_by_label("Manage location").click()
+        page.wait_for_selector("text=Manually selected")
+        page.screenshot(path="e2e-artifacts/location-desktop.png")
+        page.get_by_label("Close location settings").click()
+
         # Verify quota exhaustion error renders cleanly without saving partial turn
         console_count_before_quota = len(console_errors)
         page.get_by_placeholder("Message Askio...").fill("TRIGGER_QUOTA_ERROR")
@@ -186,19 +251,53 @@ def run_browser_qa():
         # 2. Tablet (768x1024)
         page.set_viewport_size({"width": 768, "height": 1024})
         page.wait_for_timeout(300)
+        page.get_by_label("Manage location").click()
+        page.wait_for_selector("text=Manually selected")
         overflow_tablet = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert overflow_tablet <= 0, f"Tablet horizontal overflow: {overflow_tablet}px"
+        page.screenshot(path="e2e-artifacts/location-tablet.png")
+        page.get_by_label("Close location settings").click()
         page.screenshot(path="e2e-artifacts/tablet.png")
 
-        # 3. Mobile (375x812) - verify drawer open/close and zero overflow on fresh mobile viewport
+        # 3. Mobile (375x812) - grant synthetic geolocation, verify Reset + Refresh + zero overflow
+        context.grant_permissions(["geolocation"])
+        context.set_geolocation({"latitude": 23.0225, "longitude": 72.5714, "accuracy": 40})
         mobile_page = context.new_page()
         mobile_page.set_viewport_size({"width": 375, "height": 812})
+        mobile_page.route(
+            "**/api/location/resolve*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "latitude": 23.0225,
+                    "longitude": 72.5714,
+                    "accuracy_m": 40,
+                    "locality": "Navrangpura",
+                    "city": "Ahmedabad",
+                    "district": "Ahmedabad",
+                    "state": "Gujarat",
+                    "country": "India",
+                    "source": "gps",
+                    "status": "AUTO_DETECTED",
+                    "accuracy_quality": "good",
+                    "geocoding_confidence": "high",
+                    "confidence": "high",
+                }),
+            ),
+        )
         mobile_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
         mobile_page.on("pageerror", lambda err: page_errors.append(str(err)))
         mobile_page.goto("http://localhost:3000", wait_until="networkidle")
         mobile_page.wait_for_selector("text=Synced")
+        mobile_page.get_by_label("Manage location").click()
+        mobile_page.get_by_role("button", name="Reset").click()
+        mobile_page.wait_for_selector("text=Browser location", timeout=8000)
+        mobile_page.wait_for_selector("text=Estimated uncertainty radius", timeout=8000)
         overflow_mobile = mobile_page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert overflow_mobile <= 0, f"Mobile horizontal overflow: {overflow_mobile}px"
+        mobile_page.screenshot(path="e2e-artifacts/location-mobile.png")
+        mobile_page.get_by_label("Close location settings").click()
         mobile_page.get_by_title("Open sidebar").click()
         mobile_page.wait_for_selector("text=New chat")
         mobile_page.get_by_title("Close sidebar").click()
