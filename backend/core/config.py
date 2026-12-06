@@ -53,6 +53,7 @@ class AppSettings:
     flask_env: str
     is_production: bool
     groq_api_key: str
+    groq_api_keys: tuple[str, ...]
     groq_model: str
     groq_request_timeout_s: float
     tavily_api_key: str
@@ -91,10 +92,18 @@ def load_settings() -> AppSettings:
     raw_unpooled = os.getenv("DATABASE_URL_UNPOOLED", "").strip()
     database_url_unpooled = normalize_database_url(raw_unpooled) if raw_unpooled else ""
 
+    primary_groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    extra_groq_keys = tuple(
+        k.strip()
+        for k in os.getenv("GROQ_API_KEYS", "").split(",")
+        if k.strip() and k.strip() != primary_groq_key
+    )
+
     return AppSettings(
         flask_env=flask_env,
         is_production=is_prod,
-        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        groq_api_key=primary_groq_key,
+        groq_api_keys=extra_groq_keys,
         groq_model=os.getenv("GROQ_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
         groq_request_timeout_s=float(os.getenv("GROQ_TIMEOUT_SECONDS", "35")),
         tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),

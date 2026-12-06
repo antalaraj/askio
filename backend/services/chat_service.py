@@ -5,14 +5,19 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from groq import APIError, Groq
+from groq import APIError, Groq, RateLimitError
 
-from ai.groq.client import create_groq_client
-from ai.groq.errors import normalize_groq_exception
+from ai.groq.client import GroqCredentialManager, create_groq_client
+from ai.groq.errors import (
+    AllGroqKeysExhaustedError,
+    is_auth_error,
+    is_quota_exhausted_message,
+    normalize_groq_exception,
+)
 from ai.groq.model_registry import resolve_groq_model
 from ai.groq.request_builder import build_chat_completion_kwargs
 from ai.groq.response_parser import deduplicate_sources, extract_message_text, extract_usage
-from ai.groq.retry_policy import call_with_bounded_retry
+from ai.groq.retry_policy import call_with_bounded_retry, is_failover_eligible_error
 from ai.groq.tool_orchestrator import (
     execute_tool_safely,
     get_active_tools_schema,
@@ -29,6 +34,121 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 
+class _GroqFailoverSession:
+    """Manages ordered Groq credential failover across authorized keys for one chat turn."""
+
+    def __init__(self, requested_model: str, groq_client_cls=Groq) -> None:
+        self.manager = GroqCredentialManager()
+        self.keys = self.manager.ordered_keys()
+        if not self.keys:
+            self.keys = [self.manager.select_key()]
+        self.requested_model = requested_model
+        self.groq_client_cls = groq_client_cls
+        self.active_index = 0
+        self.had_rate_limit = False
+        self.had_quota_exhausted = False
+        self.client, _ = create_groq_client(
+            api_key=self.keys[0],
+            model_override=requested_model,
+            client_cls=groq_client_cls,
+        )
+        self.capability = resolve_groq_model(self.client, requested_model)
+        self.model = self.capability.model_id
+
+    def handle_failure(self, exc: Exception) -> bool:
+        """Advance to the next authorized key on 429/quota/5xx; return False to re-raise immediately."""
+        current_key = self.keys[self.active_index]
+        if is_auth_error(exc):
+            self.manager.mark_auth_failure(current_key)
+            logger.error(
+                "Groq authentication/authorization failed on %s; halting without rotating credentials.",
+                self.manager.key_label(current_key),
+            )
+            return False
+
+        if not is_failover_eligible_error(exc):
+            return False
+
+        is_rate_limit = isinstance(exc, RateLimitError) or (
+            isinstance(exc, APIError) and getattr(exc, "status_code", None) == 429
+        )
+        if is_rate_limit:
+            self.had_rate_limit = True
+            if is_quota_exhausted_message(str(exc)):
+                self.had_quota_exhausted = True
+
+        self.manager.mark_unavailable(current_key, reason=type(exc).__name__)
+        next_index = self.active_index + 1
+        if next_index < len(self.keys):
+            next_key = self.keys[next_index]
+            logger.warning(
+                "Groq request failed (%s) on %s; failing over to %s.",
+                type(exc).__name__,
+                self.manager.key_label(current_key),
+                self.manager.key_label(next_key),
+            )
+            self.active_index = next_index
+            self.client, _ = create_groq_client(
+                api_key=next_key,
+                model_override=self.requested_model,
+                client_cls=self.groq_client_cls,
+            )
+            return True
+
+        if len(self.keys) > 1:
+            raise AllGroqKeysExhaustedError(
+                last_error=exc,
+                attempted_count=len(self.keys),
+                had_rate_limit=self.had_rate_limit,
+                had_quota_exhausted=self.had_quota_exhausted,
+            ) from exc
+        return False
+
+    def execute_completion(
+        self,
+        messages: list[dict[str, Any]],
+        active_tools: list[dict[str, Any]],
+        use_tools: bool = True,
+        tool_choice_override: Any = "auto",
+        stream: bool = False,
+    ) -> Any:
+        while True:
+            has_backup = (self.active_index + 1) < len(self.keys)
+            kwargs = build_chat_completion_kwargs(
+                messages=messages,
+                model=self.model,
+                tools=active_tools if (use_tools and active_tools) else None,
+                tool_choice=tool_choice_override,
+                stream=stream,
+                max_tokens=min(2048, self.capability.max_output_tokens),
+            )
+
+            def _invoke(request_kwargs: dict[str, Any] = kwargs):
+                try:
+                    return self.client.chat.completions.create(**request_kwargs)
+                except APIError as e:
+                    if "model_not_found" in str(e) or getattr(e, "status_code", None) == 404:
+                        resolved = resolve_groq_model(self.client, None)
+                        if resolved.model_id != self.model:
+                            logger.warning(
+                                "Model '%s' not found; using verified Groq model '%s'.",
+                                self.model,
+                                resolved.model_id,
+                            )
+                            self.capability = resolved
+                            self.model = resolved.model_id
+                            request_kwargs["model"] = self.model
+                            return self.client.chat.completions.create(**request_kwargs)
+                    raise
+
+            try:
+                retries = 0 if has_backup else 2
+                return call_with_bounded_retry(_invoke, max_retries=retries, base_delay_s=0.4)
+            except Exception as exc:
+                if not self.handle_failure(exc):
+                    raise
+
+
 def generate_chat_response(
     messages: list[dict[str, Any]],
     client_info: dict[str, Any] | None = None,
@@ -39,13 +159,12 @@ def generate_chat_response(
 ) -> tuple[dict[str, Any], int]:
     """
     Generate an AI chat response via Groq API with capability checks, token budgeting,
-    RAG retrieval citations, bounded retries on transient errors, and tool calling.
+    RAG retrieval citations, multi-key failover, bounded retries, and tool calling.
     """
     raw_requested = model_override if model_override is not None else (os.getenv("GROQ_MODEL") or DEFAULT_MODEL)
     requested = raw_requested.strip() or DEFAULT_MODEL
-    client, _ = create_groq_client(model_override=requested, client_cls=groq_client_cls)
-    capability = resolve_groq_model(client, requested)
-    model = capability.model_id
+    failover = _GroqFailoverSession(requested, groq_client_cls=groq_client_cls)
+    capability = failover.capability
 
     latest_raw_user = next(
         (str(m.get("content", "")).strip() for m in reversed(messages) if isinstance(m, dict) and str(m.get("role", "")).lower() == "user"),
@@ -82,32 +201,13 @@ def generate_chat_response(
             total_usage[key] += u.get(key, 0)
 
     def _call_groq(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
-        nonlocal model, capability
-        kwargs = build_chat_completion_kwargs(
+        return failover.execute_completion(
             messages=msgs,
-            model=model,
-            tools=active_tools if (use_tools and active_tools) else None,
-            tool_choice=tool_choice_override,
+            active_tools=active_tools,
+            use_tools=use_tools,
+            tool_choice_override=tool_choice_override,
             stream=False,
-            max_tokens=min(2048, capability.max_output_tokens),
         )
-
-        def _invoke():
-            nonlocal model, capability
-            try:
-                return client.chat.completions.create(**kwargs)
-            except APIError as e:
-                if "model_not_found" in str(e) or getattr(e, "status_code", None) == 404:
-                    resolved = resolve_groq_model(client, None)
-                    if resolved.model_id != model:
-                        logger.warning("Model '%s' not found; using verified Groq model '%s'.", model, resolved.model_id)
-                        capability = resolved
-                        model = resolved.model_id
-                        kwargs["model"] = model
-                        return client.chat.completions.create(**kwargs)
-                raise
-
-        return call_with_bounded_retry(_invoke, max_retries=2, base_delay_s=0.4)
 
     try:
         reply_text = ""
@@ -191,7 +291,7 @@ def generate_chat_response(
         return {
             "role": "assistant",
             "content": reply_text,
-            "model": model,
+            "model": failover.model,
             "tools_used": tools_used,
             "sources": deduplicate_sources(collected_sources),
             "document_citations": doc_citations,
@@ -222,9 +322,9 @@ def stream_chat_events(
     requested = raw_requested.strip() or DEFAULT_MODEL
 
     try:
-        client, _ = create_groq_client(model_override=requested, client_cls=groq_client_cls)
-        capability = resolve_groq_model(client, requested)
-        model = capability.model_id
+        failover = _GroqFailoverSession(requested, groq_client_cls=groq_client_cls)
+        capability = failover.capability
+        model = failover.model
 
         latest_raw_user = next(
             (
@@ -283,16 +383,13 @@ def stream_chat_events(
         yield ("source", {"sources": [], "document_citations": doc_citations})
 
     def _call_groq_stream_or_sync(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
-        nonlocal model, capability
-        kwargs = build_chat_completion_kwargs(
+        return failover.execute_completion(
             messages=msgs,
-            model=model,
-            tools=active_tools if (use_tools and active_tools) else None,
-            tool_choice=tool_choice_override,
-            stream=capability.supports_streaming,
-            max_tokens=min(2048, capability.max_output_tokens),
+            active_tools=active_tools,
+            use_tools=use_tools,
+            tool_choice_override=tool_choice_override,
+            stream=failover.capability.supports_streaming,
         )
-        return call_with_bounded_retry(lambda: client.chat.completions.create(**kwargs), max_retries=2, base_delay_s=0.4)
 
     try:
         # Phase 1: True Groq streaming loop supporting both live token streaming and tool-call assembly
@@ -304,44 +401,47 @@ def stream_chat_events(
                 raise TimeoutError("Stream deadline exceeded during tool orchestration.")
 
             tc_mode = initial_tool_choice if iteration == 0 else "auto"
-            raw_resp = _call_groq_stream_or_sync(
-                loop_messages,
-                use_tools=capability.supports_tools,
-                tool_choice_override=tc_mode,
-            )
+            while True:
+                raw_resp = _call_groq_stream_or_sync(
+                    loop_messages,
+                    use_tools=capability.supports_tools,
+                    tool_choice_override=tc_mode,
+                )
 
-            assembled_text_parts: list[str] = []
-            tool_call_accum: dict[int, dict[str, str]] = {}
+                assembled_text_parts: list[str] = []
+                tool_call_accum: dict[int, dict[str, str]] = {}
 
-            # Compatibility path for synchronous completion objects (e.g. non-stream models or unit test mocks)
-            choices_attr = getattr(raw_resp, "choices", None)
-            if isinstance(choices_attr, list):
-                u = extract_usage(raw_resp)
-                for key in total_usage:
-                    total_usage[key] += u.get(key, 0)
-                if not choices_attr:
-                    raise RuntimeError("Received empty choices list from Groq API.")
-                msg = choices_attr[0].message
-                if getattr(msg, "tool_calls", None) and capability.supports_tools:
-                    for idx, tc in enumerate(msg.tool_calls):
-                        tool_call_accum[idx] = {
-                            "id": tc.id,
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments or "{}",
-                        }
-                else:
-                    msg_text = extract_message_text(msg)
-                    words = msg_text.split(" ")
-                    step = 4
-                    for i in range(0, len(words), step):
-                        piece = " ".join(words[i : i + step])
-                        if i + step < len(words):
-                            piece += " "
-                        if piece:
-                            assembled_text_parts.append(piece)
-                            yield ("token", {"delta": piece})
-            else:
-                # Real Groq token & tool-call delta stream
+                # Compatibility path for synchronous completion objects (e.g. non-stream models or unit test mocks)
+                choices_attr = getattr(raw_resp, "choices", None)
+                if isinstance(choices_attr, list):
+                    u = extract_usage(raw_resp)
+                    for key in total_usage:
+                        total_usage[key] += u.get(key, 0)
+                    if not choices_attr:
+                        raise RuntimeError("Received empty choices list from Groq API.")
+                    msg = choices_attr[0].message
+                    if getattr(msg, "tool_calls", None) and capability.supports_tools:
+                        for idx, tc in enumerate(msg.tool_calls):
+                            tool_call_accum[idx] = {
+                                "id": tc.id,
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments or "{}",
+                            }
+                    else:
+                        msg_text = extract_message_text(msg)
+                        words = msg_text.split(" ")
+                        step = 4
+                        for i in range(0, len(words), step):
+                            piece = " ".join(words[i : i + step])
+                            if i + step < len(words):
+                                piece += " "
+                            if piece:
+                                assembled_text_parts.append(piece)
+                                yield ("token", {"delta": piece})
+                    break
+
+                # Real Groq token & tool-call delta stream (with pre-token failover support)
+                retry_with_next_key = False
                 try:
                     for chunk in raw_resp:
                         if time.monotonic() - started_at > stream_deadline_s:
@@ -377,10 +477,18 @@ def stream_chat_events(
                         if delta_text and not tool_call_accum:
                             assembled_text_parts.append(delta_text)
                             yield ("token", {"delta": delta_text})
+                except Exception as stream_exc:
+                    if not assembled_text_parts and not tool_call_accum and failover.handle_failure(stream_exc):
+                        retry_with_next_key = True
+                    else:
+                        raise
                 finally:
                     close_fn = getattr(raw_resp, "close", None)
                     if callable(close_fn):
                         close_fn()
+
+                if not retry_with_next_key:
+                    break
 
             if tool_call_accum and capability.supports_tools:
                 ordered_calls = [tool_call_accum[k] for k in sorted(tool_call_accum)]
@@ -474,7 +582,7 @@ def stream_chat_events(
             {
                 "role": "assistant",
                 "content": full_text,
-                "model": model,
+                "model": failover.model,
                 "tools_used": tools_used,
                 "sources": deduped_sources,
                 "document_citations": doc_citations,

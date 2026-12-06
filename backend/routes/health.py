@@ -51,7 +51,7 @@ def health_check():
             "status": "healthy",
             "service": "Askio – AI Chat Assistant API",
             "provider": "groq",
-            "groq_configured": bool(settings.groq_api_key),
+            "groq_configured": bool(settings.groq_api_key or settings.groq_api_keys),
             "model": settings.groq_model,
             "python_execution_enabled": python_enabled,
             "tools_enabled": tools_enabled,

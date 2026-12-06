@@ -86,7 +86,7 @@ class AskioApiTestCase(unittest.TestCase):
 
     def test_chat_missing_api_key(self):
         """Test POST /api/chat when GROQ_API_KEY is not set."""
-        with patch.dict(os.environ, {"GROQ_API_KEY": ""}):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "", "GROQ_API_KEYS": ""}):
             response = self.client.post(
                 '/api/chat',
                 data=json.dumps({"messages": [{"role": "user", "content": "Hello"}]}),

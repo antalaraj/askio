@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from groq import APITimeoutError
+from groq import APITimeoutError, InternalServerError, RateLimitError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -188,6 +188,100 @@ def test_sse_real_chunk_iterator_tool_assembly_and_disconnect_guard(mock_groq_cl
         gen.close()  # Simulate browser socket disconnect mid-stream (raises GeneratorExit)
 
     # Disconnected stream never adds extra messages beyond the earlier completed turn (2 messages total)
+    convs = client.get("/api/conversations").get_json()["conversations"]
+    assert len(convs[0]["messages"]) == 2
+
+
+@patch("services.groq_service.Groq")
+def test_sse_stream_failover_preserves_tools_context_and_iterator_retry(mock_groq_cls, stream_app):
+    client = stream_app.test_client()
+    csrf = client.post(
+        "/api/auth/register", json={"email": "sse_failover@example.com", "password": "Password123!"}
+    ).get_json()["csrf_token"]
+
+    conv_id = client.post(
+        "/api/conversations", json={"title": "Failover Stream"}, headers={"X-CSRF-Token": csrf}
+    ).get_json()["conversation"]["id"]
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    rate_err = RateLimitError("Rate limit exceeded", response=httpx.Response(429, request=req), body={})
+    srv_err = InternalServerError("Upstream busy", response=httpx.Response(503, request=req), body={})
+
+    tc_delta = MagicMock()
+    tc_delta.index = 0
+    tc_delta.id = "call_calc_failover"
+    tc_delta.function = MagicMock()
+    tc_delta.function.name = "calculate"
+    tc_delta.function.arguments = '{"expression": "10 + 15"}'
+
+    def _failing_before_token_iter():
+        raise rate_err
+        yield  # pragma: no cover
+
+    usage_obj = MagicMock(prompt_tokens=20, completion_tokens=8, total_tokens=28)
+    c1, c2, c3 = MagicMock(), MagicMock(), MagicMock()
+    # Key 1 fails immediately on initial create(); Key 2 executes tool call then fails pre-token on iteration 1;
+    # Key 3 receives full tool context and streams the final answer.
+    c1.chat.completions.create.side_effect = rate_err
+    c2.chat.completions.create.side_effect = [
+        iter([_make_delta_chunk(tool_calls=[tc_delta])]),
+        _failing_before_token_iter(),
+    ]
+    c3.chat.completions.create.return_value = iter(
+        [_make_delta_chunk(content="Result is "), _make_delta_chunk(content="25.", usage=usage_obj)]
+    )
+    mock_groq_cls.side_effect = [c1, c2, c3]
+
+    with patch.dict(
+        os.environ,
+        {
+            "GROQ_API_KEY": "gsk_primary_1234567890",
+            "GROQ_API_KEYS": "gsk_backup1_1234567890,gsk_backup2_1234567890",
+        },
+    ):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"messages": [{"role": "user", "content": "Compute 10 + 15"}], "conversation_id": conv_id},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.data)
+
+    names = [e[0] for e in events]
+    assert "tool_start" in names
+    assert "tool_result" in names
+    assert events[-1][0] == "message_complete"
+    assert events[-1][1]["content"] == "Result is 25."
+    assert events[-1][1]["tools_used"] == ["calculate"]
+    # Key 3 received the tool output in messages
+    c3_msgs = c3.chat.completions.create.call_args.kwargs["messages"]
+    assert any(m.get("role") == "tool" and "25" in str(m.get("content", "")) for m in c3_msgs)
+
+    # All keys exhausted emits structured SSE error without saving incomplete turn
+    for inst in (c1, c2, c3):
+        inst.chat.completions.create.side_effect = srv_err
+    mock_groq_cls.side_effect = [c1, c2, c3]
+    with (
+        patch("time.sleep", return_value=None),
+        patch.dict(
+            os.environ,
+            {
+                "GROQ_API_KEY": "gsk_primary_1234567890",
+                "GROQ_API_KEYS": "gsk_backup1_1234567890,gsk_backup2_1234567890",
+            },
+        ),
+    ):
+        err_resp = client.post(
+            "/api/chat/stream",
+            json={"messages": [{"role": "user", "content": "Will fail all"}], "conversation_id": conv_id},
+            headers={"X-CSRF-Token": csrf},
+        )
+        err_events = _parse_sse(err_resp.data)
+
+    assert err_events[-1][0] == "error"
+    assert err_events[-1][1]["code"] == "groq_service_unavailable"
+    assert err_events[-1][1]["partial_discarded"] is True
+
     convs = client.get("/api/conversations").get_json()["conversations"]
     assert len(convs[0]["messages"]) == 2
 

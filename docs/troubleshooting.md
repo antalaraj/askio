@@ -9,8 +9,8 @@
 - **Fix:** Wait ~45 seconds for `/api/health` to wake up, then click **Retry**. For zero cold starts, run via `docker compose up` locally or on an always-on host.
 
 ## 3. `429` Quota Exhausted or Rate Limit Error
-- **Cause:** Groq Free Tier RPM/TPM/TPD quota reached.
-- **Fix:** Wait until the rate window/daily quota resets (`Askio` stops retries immediately on quota exhaustion per policy). Do not rotate multiple accounts to circumvent limits.
+- **Cause:** Groq Free Tier RPM/TPM/TPD quota reached across configured credentials.
+- **Fix:** Wait until the rate window or daily quota resets before retrying. Authorized backup keys configured via `GROQ_API_KEYS` handle automatic failover within their own legitimate limits, and must never be used to circumvent provider terms or account restrictions.
 
 ## 4. `403 Missing or invalid CSRF token`
 - **Cause:** A cookie-authenticated browser tab sent a state-changing request (`POST`/`PATCH`/`DELETE`) without `X-CSRF-Token` (e.g., stale page or cross-domain cookie blocked).

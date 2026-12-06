@@ -3,9 +3,16 @@ import time
 from collections.abc import Callable
 from typing import TypeVar
 
-from groq import APIConnectionError, APIError, APITimeoutError, AuthenticationError, RateLimitError
+from groq import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AuthenticationError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 
-from ai.groq.errors import is_quota_exhausted_message
+from ai.groq.errors import is_auth_error, is_quota_exhausted_message
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -13,10 +20,10 @@ T = TypeVar("T")
 
 def is_retryable_groq_error(exc: Exception) -> bool:
     """
-    Retry ONLY transient network/timeout/5xx provider errors.
-    NEVER retry auth failures, validation errors, or quota-exhausted responses.
+    Retry ONLY transient network/timeout/5xx provider errors on the active credential.
+    NEVER retry auth failures (401/403), validation errors, or quota-exhausted responses.
     """
-    if isinstance(exc, AuthenticationError):
+    if is_auth_error(exc) or isinstance(exc, (AuthenticationError, PermissionDeniedError)):
         return False
     if isinstance(exc, RateLimitError):
         # Never retry daily quota/TPD/RPD exhaustion; only short burst RPM may retry once if needed
@@ -25,7 +32,23 @@ def is_retryable_groq_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, APIError):
         status = getattr(exc, "status_code", None)
-        return status in (500, 502, 503, 504)
+        return status is not None and status >= 500
+    return False
+
+
+def is_failover_eligible_error(exc: Exception) -> bool:
+    """
+    Determine whether an authorized backup Groq credential should be tried for the request.
+    Covers HTTP 429 (rate-limit or quota exhausted), HTTP 5xx, and connection/timeout failures.
+    Never fails over on 401/403 authentication errors or 400/404/422 client request errors.
+    """
+    if is_auth_error(exc):
+        return False
+    if isinstance(exc, (RateLimitError, APIConnectionError, APITimeoutError)):
+        return True
+    if isinstance(exc, APIError):
+        status = getattr(exc, "status_code", None)
+        return status == 429 or (status is not None and status >= 500)
     return False
 
 

@@ -14,12 +14,14 @@ class CredentialStatus:
     fingerprint: str
     healthy: bool = True
     auth_failed: bool = False
+    unavailable_reason: str = ""
 
 
 class GroqCredentialManager:
     """
-    Manages primary single GROQ_API_KEY and optional separate user-configured credentials.
-    STRICT POLICY: Never rotates keys on 429 rate-limit/quota exhaustion to bypass Groq quotas.
+    Manages primary GROQ_API_KEY and optional comma-separated authorized GROQ_API_KEYS.
+    Preserves priority order (`GROQ_API_KEY` first) and supports bounded single-pass failover
+    across authorized credentials on HTTP 429, exhausted quota, or transient 5xx responses.
     """
 
     def __init__(self, primary_key: str | None = None, optional_keys_csv: str | None = None) -> None:
@@ -43,19 +45,33 @@ class GroqCredentialManager:
             for k in keys
         }
 
-    def select_key(self) -> str:
+    def ordered_keys(self) -> list[str]:
         if not self._keys:
             raise MissingApiKeyError("GROQ_API_KEY environment variable is missing or empty.")
-        # Single-key primary selection; only skip if a key explicitly failed 401 auth
-        for key in self._keys:
-            if not self._statuses[key].auth_failed:
-                return key
+        return [key for key in self._keys if not self._statuses[key].auth_failed]
+
+    def select_key(self) -> str:
+        eligible = self.ordered_keys()
+        if eligible:
+            return eligible[0]
         return self._keys[0]
+
+    def key_label(self, key: str) -> str:
+        if key not in self._statuses:
+            return "key#unknown"
+        idx = self._keys.index(key) + 1
+        return f"key#{idx} ({self._statuses[key].fingerprint})"
 
     def mark_auth_failure(self, key: str) -> None:
         if key in self._statuses:
             self._statuses[key].auth_failed = True
             self._statuses[key].healthy = False
+            self._statuses[key].unavailable_reason = "auth_failed"
+
+    def mark_unavailable(self, key: str, reason: str = "unavailable") -> None:
+        if key in self._statuses:
+            self._statuses[key].healthy = False
+            self._statuses[key].unavailable_reason = reason
 
     def health_summary(self) -> list[dict[str, object]]:
         return [
@@ -63,6 +79,7 @@ class GroqCredentialManager:
                 "fingerprint": st.fingerprint,
                 "healthy": st.healthy,
                 "auth_failed": st.auth_failed,
+                "unavailable_reason": st.unavailable_reason,
             }
             for st in self._statuses.values()
         ]

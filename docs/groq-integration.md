@@ -15,9 +15,11 @@ Validated directly via `GET /openai/v1/models` on the zero-cost developer accoun
 
 **Excluded Models:** Audio models (`whisper-*`, `canopylabs/orpheus-*`), safety classifiers (`llama-prompt-guard-*`, `openai/gpt-oss-safeguard-20b`), and low-context `allam-2-7b` (`4,096` ctx) are blocked from chat orchestration in `ai/groq/model_capabilities.py`. Previously referenced models unavailable on the account (`/models`) are not hardcoded as fallbacks.
 
-## Credential, Quota & Retry Governance
+## Credential, Quota & Failover Governance
 
-- **Single-Key Primary:** `GROQ_API_KEY` is used by default (`GroqCredentialManager`).
-- **Optional Multi-Credential Support:** `GROQ_API_KEYS` is optional for separate user/project credentials and **never** rotates keys on `429` quota exhaustion to bypass Groq rate limits.
-- **Retries & Hard Stop:** `ai/groq/retry_policy.py` retries transient `APIConnectionError`, `APITimeoutError`, and `5xx` responses up to 2 times with exponential backoff (`0.4s`, `0.8s`). Quota exhaustion (`429` TPD/RPD/quota messages) and `401` auth failures **stop immediately** with normalized user errors (`groq_quota_exhausted`, `groq_auth_failed`).
+- **Primary & Authorized Backup Keys:** `GROQ_API_KEY` is always tried first, followed in order by optional comma-separated authorized credentials in `GROQ_API_KEYS` (e.g., two additional keys) via `GroqCredentialManager`. Raw keys are never logged or exposed (only 8-char SHA-256 fingerprints appear in logs).
+- **Ordered Failover:** When a credential encounters an HTTP `429` rate limit, exhausted quota, or temporary `5xx`/connection failure, `services/chat_service.py` fails over cleanly to the next configured key (at most once per key per turn), preserving conversation history, tool outputs, and SSE streaming (when no output tokens have been emitted yet).
+- **Auth Separation & Hard Stop:** `401`/`403` authentication/authorization failures are handled separately — `mark_auth_failure()` flags the credential and halts immediately (`groq_auth_failed`) without rotating invalid credentials.
+- **Usage Integrity:** Keys must belong to legitimately authorized credentials within their individual permitted usage — never configure extra keys to circumvent provider rate limits or account restrictions.
+- **Retries & All-Keys-Exhausted Guidance:** When no backup key remains, `ai/groq/retry_policy.py` retries transient connection/timeout/`5xx` errors up to 2 times (`0.4s`, `0.8s`), while exhausted keys return a clear `429` or `503` error with retry guidance.
 - **Token-Aware Truncation:** `ai/prompts/prompt_builder.py` guarantees the backend system prompt, untrusted document excerpts, and latest user message always fit inside `model.context_window - model.max_output_tokens - 2000`.
