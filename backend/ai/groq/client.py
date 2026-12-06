@@ -88,5 +88,9 @@ def create_groq_client(
         model = DEFAULT_MODEL
 
     timeout_s = float(os.getenv("GROQ_TIMEOUT_SECONDS", "35"))
-    client = client_cls(api_key=resolved_key, timeout=timeout_s)
+    base_url = os.getenv("GROQ_BASE_URL", "").strip()
+    if base_url:
+        client = client_cls(api_key=resolved_key, timeout=timeout_s, base_url=base_url)
+    else:
+        client = client_cls(api_key=resolved_key, timeout=timeout_s)
     return client, model

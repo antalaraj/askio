@@ -84,3 +84,15 @@ def test_credential_manager_single_key_primary():
     summary = mgr.health_summary()
     assert len(summary) == 2
     assert "gsk_" not in str(summary)
+
+
+def test_strict_groq_only_no_other_ai_provider_sdks():
+    """Verify zero non-Groq AI inference SDKs exist in dependencies or imports."""
+    backend_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    req_text = open(os.path.join(backend_root, "requirements.txt"), encoding="utf-8").read().lower()
+    lock_text = open(os.path.join(backend_root, "requirements.lock"), encoding="utf-8").read().lower()
+    forbidden = ("openai", "anthropic", "google-generativeai", "google-genai", "mistralai", "cohere", "xai-sdk")
+    for pkg in forbidden:
+        assert pkg not in req_text
+        assert pkg not in lock_text
+

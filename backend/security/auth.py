@@ -53,27 +53,32 @@ def generate_session_secrets() -> tuple[str, str, str, datetime]:
     return raw_token, token_hash, csrf_token, expires_at
 
 
+def _is_https_request() -> bool:
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    return request.is_secure or proto == "https"
+
+
 def attach_session_cookie(response: Response, raw_token: str) -> None:
-    is_prod = current_app.config.get("ASKIO_ENV") == "production"
-    samesite = "None" if is_prod else "Lax"
+    is_https = _is_https_request()
+    samesite = "None" if is_https else "Lax"
     response.set_cookie(
         SESSION_COOKIE_NAME,
         raw_token,
         max_age=SESSION_TTL_DAYS * 86400,
         httponly=True,
-        secure=is_prod,
+        secure=is_https,
         samesite=samesite,
         path="/",
     )
 
 
 def clear_session_cookie(response: Response) -> None:
-    is_prod = current_app.config.get("ASKIO_ENV") == "production"
-    samesite = "None" if is_prod else "Lax"
+    is_https = _is_https_request()
+    samesite = "None" if is_https else "Lax"
     response.delete_cookie(
         SESSION_COOKIE_NAME,
         path="/",
-        secure=is_prod,
+        secure=is_https,
         samesite=samesite,
     )
 

@@ -113,12 +113,24 @@ jobs:
           psql -h localhost -U askio -d askio -c "SELECT count(*) AS users_restored FROM users; SELECT count(*) AS messages_restored FROM messages;"
           rm -f /tmp/askio_backup.sql
 
-      - name: Validate Docker Compose config and build images
+      - name: Validate Docker Compose config and boot full runtime stack
         env:
-          GROQ_API_KEY: dummy_build_check_key
+          GROQ_API_KEY: gsk_ci_mock_test_key_1234567890
         run: |
-          docker compose config -q
-          docker compose build
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build
+          python -m pip install playwright httpx
+          python -m playwright install chromium
+          python scripts/ci_e2e_docker_playwright.py
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml logs --no-color
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml down -v
+
+      - name: Upload Playwright Viewport Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-viewport-screenshots
+          path: e2e-artifacts/*.png
 
   frontend-quality-and-build:
     name: Frontend (Lockfile, Audit, Lint, Vitest, Build)
