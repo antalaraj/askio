@@ -6,7 +6,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 2 --threads 4 --timeout 90
+    startCommand: alembic upgrade head && gunicorn -c gunicorn.conf.py app:app
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
@@ -15,6 +15,8 @@ services:
         value: production
       - key: ENABLE_PYTHON_EXECUTION
         value: "false"
+      - key: DATABASE_URL
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL

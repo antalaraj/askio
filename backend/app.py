@@ -86,6 +86,16 @@ def create_app(test_config: dict | None = None) -> Flask:
         response.headers["X-Request-ID"] = getattr(g, "request_id", "")
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        started = getattr(g, "request_started_at", None)
+        if started is not None and not flask_app.testing:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.info(
+                "http_request method=%s path=%s status=%d duration_ms=%.2f",
+                request.method,
+                request.path,
+                response.status_code,
+                duration_ms,
+            )
         return response
 
     @flask_app.errorhandler(AskioError)

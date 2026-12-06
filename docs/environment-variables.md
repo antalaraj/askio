@@ -1,0 +1,26 @@
+# Environment Variables Reference
+
+Never commit `.env` files containing real credentials to version control.
+
+## Backend (`backend/.env`)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `GROQ_API_KEY` | **Yes** | — | Primary Groq API key (`gsk_...`). Stored strictly server-side. |
+| `GROQ_MODEL` | No | `qwen/qwen3.8-27b` | Default verified Groq chat/tool model ID. |
+| `GROQ_TIMEOUT_SECONDS` | No | `35` | Request timeout for Groq API calls in seconds. |
+| `GROQ_API_KEYS` | No | `""` | Optional comma-separated legitimate credentials (never used to bypass quotas). |
+| `DATABASE_URL` | No | `sqlite:///askio.db` | SQLAlchemy URI (`postgresql+psycopg://...` recommended for production). |
+| `FRONTEND_URL` | Prod: **Yes** | Dev: `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated strict CORS allowlist (no wildcard `*` in production). |
+| `FLASK_ENV` | No | `development` | Set to `production` in cloud/Docker deployments (enables `Secure; SameSite=None` cookies). |
+| `ENABLE_PYTHON_EXECUTION` | No | `false` | Must remain `false` unless running in a container/gVisor sandbox. |
+| `TAVILY_API_KEY` | No | `""` | Optional Tavily Search key (zero-cost DuckDuckGo/RSS/Wikipedia work without it). |
+| `RATE_LIMIT_WINDOW_S` | No | `60` | Per-worker sliding-window duration in seconds. |
+| `RATE_LIMIT_MAX_REQUESTS` | No | `35` | Max requests per IP per window per worker. |
+| `PORT` | No | `5000` | HTTP server port. |
+
+## Frontend (`frontend/.env`)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `VITE_API_URL` | Prod: **Yes** | `http://localhost:5000` | Backend base URL baked at Vite build time (`https://askio-backend.onrender.com`). |
