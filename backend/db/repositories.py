@@ -5,7 +5,17 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from db.models import Conversation, Message, ProviderUsage, User, UserSession, UserSetting
+from db.models import (
+    Conversation,
+    Document,
+    DocumentChunk,
+    Message,
+    ProviderUsage,
+    User,
+    UserSession,
+    UserSetting,
+)
+from services.rag_service import ChunkRecord
 
 
 def _parse_iso_dt(raw: str | None) -> datetime:
@@ -302,3 +312,107 @@ def record_provider_usage(
     )
     session.add(rec)
     session.flush()
+
+
+def serialize_document(doc: Document, chunk_count: int | None = None) -> dict[str, Any]:
+    return {
+        "id": doc.id,
+        "filename": doc.filename,
+        "sha256_hash": doc.sha256_hash,
+        "char_count": doc.char_count,
+        "page_count": doc.page_count,
+        "chunk_count": chunk_count if chunk_count is not None else len(doc.chunks),
+        "createdAt": doc.created_at.isoformat(),
+    }
+
+
+def get_user_document_by_hash(session: Session, user_id: str, sha256_hash: str) -> Document | None:
+    stmt = (
+        select(Document)
+        .options(selectinload(Document.chunks))
+        .where(Document.user_id == user_id, Document.sha256_hash == sha256_hash)
+    )
+    return session.scalar(stmt)
+
+
+def create_document_with_chunks(
+    session: Session,
+    user_id: str,
+    filename: str,
+    sha256_hash: str,
+    char_count: int,
+    page_count: int,
+    chunks: list[ChunkRecord],
+    conversation_id: str | None = None,
+) -> Document:
+    doc = Document(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        filename=filename,
+        sha256_hash=sha256_hash,
+        char_count=char_count,
+        page_count=page_count,
+    )
+    session.add(doc)
+    session.flush()
+
+    for c in chunks:
+        session.add(
+            DocumentChunk(
+                document_id=doc.id,
+                user_id=user_id,
+                chunk_index=c.chunk_index,
+                page_number=c.page_number,
+                char_start=c.char_start,
+                char_end=c.char_end,
+                token_estimate=c.token_estimate,
+                content=c.content,
+            )
+        )
+    session.flush()
+    return doc
+
+
+def list_documents_for_user(session: Session, user_id: str) -> list[Document]:
+    stmt = (
+        select(Document)
+        .options(selectinload(Document.chunks))
+        .where(Document.user_id == user_id)
+        .order_by(Document.created_at.desc())
+    )
+    return list(session.scalars(stmt).all())
+
+
+def get_document_chunks_for_user(session: Session, user_id: str, document_id: str) -> tuple[Document | None, list[ChunkRecord]]:
+    stmt = (
+        select(Document)
+        .options(selectinload(Document.chunks))
+        .where(Document.id == document_id, Document.user_id == user_id)
+    )
+    doc = session.scalar(stmt)
+    if not doc:
+        return None, []
+    records = [
+        ChunkRecord(
+            chunk_index=c.chunk_index,
+            page_number=c.page_number,
+            char_start=c.char_start,
+            char_end=c.char_end,
+            token_estimate=c.token_estimate,
+            content=c.content,
+            filename=doc.filename,
+            document_id=doc.id,
+        )
+        for c in doc.chunks
+    ]
+    return doc, records
+
+
+def delete_document_for_user(session: Session, user_id: str, document_id: str) -> bool:
+    stmt = select(Document).where(Document.id == document_id, Document.user_id == user_id)
+    doc = session.scalar(stmt)
+    if not doc:
+        return False
+    session.delete(doc)
+    session.flush()
+    return True

@@ -20,6 +20,7 @@ from ai.groq.usage_tracker import GLOBAL_USAGE_TRACKER
 from ai.prompts.prompt_builder import sanitize_and_truncate_messages
 from ai.prompts.system_prompt import wrap_untrusted_tool_output
 from core.config import DEFAULT_MODEL
+from services.rag_service import ChunkRecord, chunk_pages, retrieve_relevant_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -32,16 +33,30 @@ def generate_chat_response(
     document_context: dict[str, Any] | None = None,
     groq_client_cls=Groq,
     model_override: str | None = None,
+    rag_chunks: list[ChunkRecord] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """
     Generate an AI chat response via Groq API with capability checks, token budgeting,
-    bounded retries on transient errors, and controlled multi-step tool calling.
+    RAG retrieval citations, bounded retries on transient errors, and tool calling.
     """
     raw_requested = model_override if model_override is not None else (os.getenv("GROQ_MODEL") or DEFAULT_MODEL)
     requested = raw_requested.strip() or DEFAULT_MODEL
     client, _ = create_groq_client(model_override=requested, client_cls=groq_client_cls)
     capability = resolve_groq_model(client, requested)
     model = capability.model_id
+
+    latest_raw_user = next(
+        (str(m.get("content", "")).strip() for m in reversed(messages) if isinstance(m, dict) and str(m.get("role", "")).lower() == "user"),
+        "",
+    )
+
+    retrieved_excerpts: list[dict[str, Any]] | None = None
+    if rag_chunks is not None:
+        retrieved_excerpts = retrieve_relevant_chunks(latest_raw_user, rag_chunks)
+    elif document_context and isinstance(document_context, dict) and document_context.get("text"):
+        doc_name = str(document_context.get("filename", "uploaded_document"))[:180]
+        inline_chunks = chunk_pages([{"page_number": 1, "text": str(document_context["text"])}], filename=doc_name)
+        retrieved_excerpts = retrieve_relevant_chunks(latest_raw_user, inline_chunks)
 
     # Reserve output/tool buffer out of model context window
     input_budget = max(4096, capability.context_window - capability.max_output_tokens - 2000)
@@ -50,6 +65,7 @@ def generate_chat_response(
         client_info,
         document_context,
         max_context_tokens=input_budget,
+        retrieved_excerpts=retrieved_excerpts,
     )
     last_user_text = next((m["content"] for m in reversed(loop_messages) if m.get("role") == "user"), "")
     initial_tool_choice = infer_forced_tool_choice(last_user_text) if capability.supports_tools else "auto"
@@ -158,12 +174,25 @@ def generate_chat_response(
             completion_tokens=total_usage["completion_tokens"],
         )
 
+        doc_citations = [
+            {
+                "document_id": ex.get("document_id"),
+                "filename": ex.get("filename"),
+                "page_number": ex.get("page_number"),
+                "chunk_index": ex.get("chunk_index"),
+                "score": ex.get("score"),
+                "excerpt": ex.get("excerpt"),
+            }
+            for ex in (retrieved_excerpts or [])
+        ]
+
         return {
             "role": "assistant",
             "content": reply_text,
             "model": model,
             "tools_used": tools_used,
             "sources": deduplicate_sources(collected_sources),
+            "document_citations": doc_citations,
             "usage": total_usage,
         }, 200
     except Exception as exc:

@@ -19,12 +19,14 @@ def generate_chat_response(
     messages: list[dict[str, Any]],
     client_info: dict[str, Any] | None = None,
     document_context: dict[str, Any] | None = None,
+    rag_chunks: Any = None,
 ) -> tuple[dict[str, Any], int]:
     return _generate_chat_response(
         messages=messages,
         client_info=client_info,
         document_context=document_context,
         groq_client_cls=Groq,
+        rag_chunks=rag_chunks,
     )
 
 

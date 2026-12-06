@@ -8,6 +8,7 @@ from db.repositories import (
     add_message_to_conversation,
     create_conversation,
     get_conversation_for_user,
+    get_document_chunks_for_user,
     record_provider_usage,
 )
 from db.session import session_scope
@@ -75,7 +76,23 @@ def chat():
         if document_context is not None and not isinstance(document_context, dict):
             document_context = None
 
-        response_payload, status_code = generate_chat_response(messages, client_info, document_context)
+        rag_chunks = None
+        document_id = data.get("document_id") or (
+            document_context.get("document_id") if isinstance(document_context, dict) else None
+        )
+        if document_id and session_factory:
+            if not current_user:
+                raise NotFoundError("Document not found.")
+            with session_scope(session_factory) as db:
+                doc_obj, rag_chunks = get_document_chunks_for_user(db, current_user.id, str(document_id))
+                if not doc_obj:
+                    raise NotFoundError("Document not found.")
+                if not document_context:
+                    document_context = {"filename": doc_obj.filename, "document_id": doc_obj.id}
+
+        response_payload, status_code = generate_chat_response(
+            messages, client_info, document_context, rag_chunks=rag_chunks
+        )
 
         if session_factory:
             usage = response_payload.get("usage") or {}

@@ -23,6 +23,7 @@ def sanitize_and_truncate_messages(
     document_context: dict[str, Any] | None = None,
     max_history_messages: int = MAX_HISTORY_MESSAGES,
     max_context_tokens: int = 12000,
+    retrieved_excerpts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Validate, sanitize, and truncate conversation history by message count AND token budget.
@@ -57,7 +58,7 @@ def sanitize_and_truncate_messages(
     dynamic_system_prompt = (
         SYSTEM_PROMPT
         + build_user_context_block(client_info)
-        + wrap_untrusted_document(document_context)
+        + wrap_untrusted_document(document_context, retrieved_excerpts=retrieved_excerpts)
     )
 
     system_tokens = estimate_tokens(dynamic_system_prompt)

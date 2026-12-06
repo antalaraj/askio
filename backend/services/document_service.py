@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import logging
@@ -10,11 +11,13 @@ from pypdf import PdfReader
 logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5MB
-MAX_EXTRACTED_CHARS = 15000
+MAX_EXTRACTED_CHARS = 60000
+MAX_PREVIEW_CHARS = 15000
 MAX_PDF_PAGES = 50
 MAX_PARSE_SECONDS = 8.0
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".json"}
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+
 
 def sanitize_filename(raw_name: str) -> str:
     """Strip path traversal components and unsafe characters from uploaded filenames."""
@@ -24,6 +27,7 @@ def sanitize_filename(raw_name: str) -> str:
     if not cleaned:
         return "uploaded_document"
     return cleaned[:180]
+
 
 def _validate_file_signature(ext: str, file_bytes: bytes) -> str | None:
     """Validate magic bytes / text signature independent of filename extension."""
@@ -36,7 +40,6 @@ def _validate_file_signature(ext: str, file_bytes: bytes) -> str | None:
             return "Invalid PDF file signature: file content does not match PDF format."
         return None
 
-    # Plain-text formats (.txt, .md, .csv, .json): forbid null bytes and invalid UTF-8 binary blobs
     if b"\x00" in file_bytes[:8192]:
         return f"Invalid {ext} file: binary content detected."
 
@@ -53,10 +56,18 @@ def _validate_file_signature(ext: str, file_bytes: bytes) -> str | None:
 
     return None
 
+
+def _clean_text(text: str) -> str:
+    """Normalize excessive blank lines/whitespace while keeping paragraph breaks."""
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    normalized = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", normalized).strip()
+
+
 def extract_document_text(filename: str, file_bytes: bytes) -> dict[str, Any]:
     """
-    Extract readable text from uploaded PDF or plain-text documents after
-    filename sanitization, magic-byte validation, and resource bounds.
+    Extract readable, page-attributed text from uploaded PDF or plain-text documents
+    after filename sanitization, magic-byte validation, SHA-256 hashing, and resource bounds.
     """
     if not filename or not isinstance(filename, str):
         return {"error": "Filename is missing."}
@@ -77,8 +88,11 @@ def extract_document_text(filename: str, file_bytes: bytes) -> dict[str, Any]:
     if sig_error:
         return {"error": sig_error}
 
+    sha256_hash = hashlib.sha256(file_bytes).hexdigest()
     started = time.monotonic()
+
     try:
+        pages: list[dict[str, Any]] = []
         if ext == ".pdf":
             reader = PdfReader(io.BytesIO(file_bytes))
             if getattr(reader, "is_encrypted", False):
@@ -90,31 +104,37 @@ def extract_document_text(filename: str, file_bytes: bytes) -> dict[str, Any]:
                     "error": f"PDF has {page_count} pages, exceeding the maximum allowed limit of {MAX_PDF_PAGES} pages."
                 }
 
-            pages_text = []
             for idx, page in enumerate(reader.pages):
                 if time.monotonic() - started > MAX_PARSE_SECONDS:
                     return {"error": "PDF parsing exceeded the processing time limit."}
-                txt = page.extract_text() or ""
-                if txt.strip():
-                    pages_text.append(f"[Page {idx + 1}]\n{txt.strip()}")
-            full_text = "\n\n".join(pages_text)
+                txt = _clean_text(page.extract_text() or "")
+                if txt:
+                    pages.append({"page_number": idx + 1, "text": txt})
+
+            full_text = "\n\n".join(f"[Page {p['page_number']}]\n{p['text']}" for p in pages)
         else:
             page_count = 1
-            full_text = file_bytes.decode("utf-8-sig").strip()
+            cleaned = _clean_text(file_bytes.decode("utf-8-sig"))
+            if cleaned:
+                pages.append({"page_number": 1, "text": cleaned})
+            full_text = cleaned
 
         if not full_text:
             return {"error": "No readable text could be extracted from this document."}
 
         truncated = len(full_text) > MAX_EXTRACTED_CHARS
-        extracted = full_text[:MAX_EXTRACTED_CHARS]
+        bounded_full = full_text[:MAX_EXTRACTED_CHARS]
 
         return {
             "filename": safe_name,
-            "text": extracted,
-            "char_count": len(extracted),
+            "sha256_hash": sha256_hash,
+            "text": bounded_full[:MAX_PREVIEW_CHARS],
+            "full_text": bounded_full,
+            "pages": pages,
+            "char_count": len(bounded_full),
             "page_count": page_count,
             "truncated": truncated,
         }
     except Exception as e:
         logger.error("Document extraction error for '%s': %s", safe_name, str(e))
-        return {"error": f"Failed to parse document: {str(e)}"}
+        return {"error": f"Failed to parse document: {e!s}"}
