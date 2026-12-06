@@ -1,14 +1,15 @@
-import unittest
-from unittest.mock import patch, MagicMock
 import json
 import os
 import sys
+import unittest
+from unittest.mock import MagicMock, patch
 
 # Add parent directory to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from app import app
-from services.groq_service import sanitize_and_truncate_messages, SYSTEM_PROMPT
+from services.groq_service import SYSTEM_PROMPT, sanitize_and_truncate_messages
+
 
 class AskioApiTestCase(unittest.TestCase):
     def setUp(self):

@@ -1,14 +1,15 @@
+import logging
 import os
 import re
-import logging
 import xml.etree.ElementTree as ET
+from typing import Any
 from urllib.parse import quote_plus
-from typing import Dict, Any, List
+
 import httpx
 
 logger = logging.getLogger(__name__)
 
-def _google_news_rss_search(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+def _google_news_rss_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
     """Fetch real-time news articles from Google News RSS (zero-config, highly reliable)."""
     encoded = quote_plus(query)
     url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
@@ -17,7 +18,7 @@ def _google_news_rss_search(query: str, max_results: int = 5) -> List[Dict[str, 
         if resp.status_code != 200:
             return []
         root = ET.fromstring(resp.text)
-        results: List[Dict[str, str]] = []
+        results: list[dict[str, str]] = []
         for item in root.findall(".//item")[:max_results]:
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
@@ -33,7 +34,7 @@ def _google_news_rss_search(query: str, max_results: int = 5) -> List[Dict[str, 
                 })
         return results
 
-def _wikipedia_search(query: str, max_results: int = 3) -> List[Dict[str, str]]:
+def _wikipedia_search(query: str, max_results: int = 3) -> list[dict[str, str]]:
     """Fallback factual search via Wikipedia API."""
     # Strip temporal words that confuse Wikipedia's exact search
     cleaned = re.sub(r"\b(latest|news|recent|today|current|2025|2026|update|updates)\b", "", query, flags=re.IGNORECASE).strip()
@@ -62,7 +63,7 @@ def _wikipedia_search(query: str, max_results: int = 3) -> List[Dict[str, str]]:
             for item in items
         ]
 
-def web_search(query: str, max_results: int = 5) -> Dict[str, Any]:
+def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
     """
     Perform real-time web search.
     Uses Tavily if configured; otherwise combines DuckDuckGo, Google News RSS, and Wikipedia.

@@ -32,14 +32,24 @@ def is_python_execution_enabled() -> bool:
 
 def _apply_posix_limits() -> None:
     """Apply resource limits on POSIX systems before exec inside child process."""
+    if os.name != "posix":
+        return
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (MAX_EXECUTION_SECONDS, MAX_EXECUTION_SECONDS))
-        resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
-        if hasattr(resource, "RLIMIT_FSIZE"):
-            resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+
+        setrlimit = resource.__dict__.get("setrlimit")
+        if setrlimit is None:
+            return
+        rlimit_cpu = resource.__dict__.get("RLIMIT_CPU")
+        rlimit_as = resource.__dict__.get("RLIMIT_AS")
+        rlimit_fsize = resource.__dict__.get("RLIMIT_FSIZE")
+        if rlimit_cpu is not None:
+            setrlimit(rlimit_cpu, (MAX_EXECUTION_SECONDS, MAX_EXECUTION_SECONDS))
+        if rlimit_as is not None:
+            setrlimit(rlimit_as, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+        if rlimit_fsize is not None:
+            setrlimit(rlimit_fsize, (1024 * 1024, 1024 * 1024))
     except Exception:
-        # Resource module is unavailable on Windows or restricted containers
         pass
 
 def _validate_python_ast(code: str) -> None:

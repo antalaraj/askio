@@ -78,7 +78,7 @@ def _resolve_and_validate_url(url: str) -> tuple[bool, str, str, str, int]:
 
         pinned_ip = ""
         for info in addr_info:
-            ip_str = info[4][0].split("%")[0]
+            ip_str = str(info[4][0]).split("%")[0]
             if not _is_public_ip(ip_str):
                 return False, "Access to private or internal network addresses is blocked for security.", "", "", 0
             if not pinned_ip:

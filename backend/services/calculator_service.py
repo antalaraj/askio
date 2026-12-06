@@ -3,10 +3,11 @@ import math
 import operator
 import re
 import statistics
-from typing import Dict, Any
+from collections.abc import Callable
+from typing import Any
 
 # Safe binary and unary operators
-SAFE_OPERATORS = {
+SAFE_BINARY_OPERATORS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
@@ -14,12 +15,15 @@ SAFE_OPERATORS = {
     ast.FloorDiv: operator.floordiv,
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
+}
+
+SAFE_UNARY_OPERATORS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
     ast.USub: operator.neg,
     ast.UAdd: operator.pos,
 }
 
 # Safe mathematical functions and constants
-SAFE_FUNCTIONS = {
+SAFE_FUNCTIONS: dict[str, Callable[..., Any]] = {
     "abs": abs,
     "round": round,
     "min": min,
@@ -68,27 +72,27 @@ def _eval_ast(node: ast.AST) -> Any:
     if isinstance(node, ast.Expression):
         return _eval_ast(node.body)
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float)):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return node.value
-        raise ValueError(f"Unsupported constant: {node.value}")
+        raise ValueError(f"Unsupported constant: {node.value!r}")
     if isinstance(node, ast.Name):
         if node.id in SAFE_CONSTANTS:
             return SAFE_CONSTANTS[node.id]
         raise ValueError(f"Unknown identifier: {node.id}")
     if isinstance(node, ast.BinOp):
-        op_type = type(node.op)
-        if op_type not in SAFE_OPERATORS:
-            raise ValueError(f"Unsupported operator: {op_type.__name__}")
+        bin_op_type = type(node.op)
+        if bin_op_type not in SAFE_BINARY_OPERATORS:
+            raise ValueError(f"Unsupported operator: {bin_op_type.__name__}")
         left = _eval_ast(node.left)
         right = _eval_ast(node.right)
-        if op_type is ast.Pow and isinstance(right, (int, float)) and abs(right) > 1000:
+        if bin_op_type is ast.Pow and isinstance(right, (int, float)) and abs(right) > 1000:
             raise ValueError("Exponent too large (max 1000).")
-        return SAFE_OPERATORS[op_type](left, right)
+        return SAFE_BINARY_OPERATORS[bin_op_type](left, right)
     if isinstance(node, ast.UnaryOp):
-        op_type = type(node.op)
-        if op_type not in SAFE_OPERATORS:
-            raise ValueError(f"Unsupported unary operator: {op_type.__name__}")
-        return SAFE_OPERATORS[op_type](_eval_ast(node.operand))
+        un_op_type = type(node.op)
+        if un_op_type not in SAFE_UNARY_OPERATORS:
+            raise ValueError(f"Unsupported unary operator: {un_op_type.__name__}")
+        return SAFE_UNARY_OPERATORS[un_op_type](_eval_ast(node.operand))
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in SAFE_FUNCTIONS:
             raise ValueError("Unsupported function call.")
@@ -98,7 +102,7 @@ def _eval_ast(node: ast.AST) -> Any:
         return [_eval_ast(el) for el in node.elts]
     raise ValueError(f"Unsupported syntax element: {type(node).__name__}")
 
-def calculate_expression(expression: str) -> Dict[str, Any]:
+def calculate_expression(expression: str) -> dict[str, Any]:
     """Safely evaluate a mathematical expression using Python's AST."""
     if not expression or not isinstance(expression, str):
         return {"error": "Expression must be a non-empty string."}

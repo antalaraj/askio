@@ -145,28 +145,31 @@ def test_python_execution_disabled_by_default():
 
 def test_rate_limit_enforced_when_enabled():
     """Sliding-window rate limiter returns 429 after exceeding max requests."""
-    askio_app_module._rate_limit_buckets.clear()
+    limiter = askio_app_module.app.extensions["rate_limiter"]
+    limiter.clear()
     client = askio_app_module.app.test_client()
     prev_testing = askio_app_module.app.testing
+    prev_max = limiter.max_requests
     askio_app_module.app.config["ENFORCE_RATE_LIMIT_IN_TESTS"] = True
 
     try:
-        with patch.object(askio_app_module, "RATE_LIMIT_MAX_REQUESTS", 3):
-            for _ in range(3):
-                r = client.post(
-                    "/api/upload",
-                    data={"file": (io.BytesIO(b"hello world"), "ok.txt")},
-                    content_type="multipart/form-data",
-                )
-                assert r.status_code == 200
-
-            blocked = client.post(
+        limiter.max_requests = 3
+        for _ in range(3):
+            r = client.post(
                 "/api/upload",
                 data={"file": (io.BytesIO(b"hello world"), "ok.txt")},
                 content_type="multipart/form-data",
             )
-            assert blocked.status_code == 429
+            assert r.status_code == 200
+
+        blocked = client.post(
+            "/api/upload",
+            data={"file": (io.BytesIO(b"hello world"), "ok.txt")},
+            content_type="multipart/form-data",
+        )
+        assert blocked.status_code == 429
     finally:
+        limiter.max_requests = prev_max
+        limiter.clear()
         askio_app_module.app.config["ENFORCE_RATE_LIMIT_IN_TESTS"] = False
         askio_app_module.app.testing = prev_testing
-        askio_app_module._rate_limit_buckets.clear()
