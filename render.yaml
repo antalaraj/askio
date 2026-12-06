@@ -11,6 +11,10 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: FLASK_ENV
+        value: production
+      - key: ENABLE_PYTHON_EXECUTION
+        value: "false"
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
@@ -18,7 +22,7 @@ services:
       - key: TAVILY_API_KEY
         sync: false
       - key: FRONTEND_URL
-        value: "*"
+        value: "https://askio-ai.onrender.com,https://askio-frontend.onrender.com"
 
   # Frontend Static Site (React + Vite)
   - type: web

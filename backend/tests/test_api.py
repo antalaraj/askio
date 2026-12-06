@@ -125,14 +125,24 @@ class AskioApiTestCase(unittest.TestCase):
         self.assertEqual(res.get("result"), 20012)
 
     def test_code_executor_sandbox(self):
-        """Test safe Python sandbox execution and restriction."""
+        """Test Python execution disabled by default and AST restriction when explicitly enabled."""
         from services.code_executor_service import execute_python_code
-        ok = execute_python_code("print(2 ** 10)")
-        self.assertTrue(ok.get("success"))
-        self.assertEqual(ok.get("stdout"), "1024")
 
-        blocked = execute_python_code("import os; print(os.listdir('.'))")
-        self.assertIn("Sandbox restriction", blocked.get("error", ""))
+        with patch.dict(os.environ, {"ENABLE_PYTHON_EXECUTION": "false"}):
+            disabled_res = execute_python_code("print(2 ** 10)")
+            self.assertFalse(disabled_res.get("success"))
+            self.assertTrue(disabled_res.get("disabled"))
+
+        with patch.dict(os.environ, {"ENABLE_PYTHON_EXECUTION": "true"}):
+            ok = execute_python_code("print(2 ** 10)")
+            self.assertTrue(ok.get("success"))
+            self.assertEqual(ok.get("stdout"), "1024")
+
+            blocked = execute_python_code("import os; print(os.listdir('.'))")
+            self.assertIn("Sandbox restriction", blocked.get("error", ""))
+
+            dunder_blocked = execute_python_code("print(().__class__.__mro__)")
+            self.assertIn("Sandbox restriction", dunder_blocked.get("error", ""))
 
     def test_url_ssrf_protection(self):
         """Test that internal/private URLs are blocked."""

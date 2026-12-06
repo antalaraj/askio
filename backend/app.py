@@ -1,13 +1,18 @@
-import os
-import time
 import logging
+import os
+import re
+import time
+import uuid
 from collections import defaultdict, deque
-from flask import Flask, request, jsonify
-from flask_cors import CORS
+
 from dotenv import load_dotenv
-from groq import RateLimitError, AuthenticationError, APIConnectionError, APITimeoutError, APIError
-from services.groq_service import generate_chat_response, DEFAULT_MODEL, MissingApiKeyError
+from flask import Flask, g, jsonify, request
+from flask_cors import CORS
+from groq import APIConnectionError, APIError, APITimeoutError, AuthenticationError, RateLimitError
+
+from services.code_executor_service import is_python_execution_enabled
 from services.document_service import extract_document_text
+from services.groq_service import DEFAULT_MODEL, MissingApiKeyError, generate_chat_response
 
 # Load environment variables
 load_dotenv()
@@ -23,32 +28,57 @@ app = Flask(__name__)
 # Hard limit on incoming HTTP request payload (6 MB)
 app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
 
-# Configure CORS to permit all origins cleanly (supporting both askio-frontend and askio-ai)
-frontend_env = os.getenv("FRONTEND_URL", "").strip()
-if frontend_env and frontend_env != "*":
-    # Strip any trailing slashes from allowed origins
-    allowed_origins = [origin.strip().rstrip('/') for origin in frontend_env.split(",") if origin.strip()]
-    # Ensure both production frontends are present if not wildcard
-    for extra in ["https://askio-ai.onrender.com", "https://askio-frontend.onrender.com"]:
-        if extra not in allowed_origins:
-            allowed_origins.append(extra)
-    CORS(app, resources={r"/*": {"origins": allowed_origins, "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Accept"]}})
-else:
-    CORS(app, resources={r"/*": {"origins": "*", "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Accept"]}})
+DEFAULT_PRODUCTION_ORIGINS = [
+    "https://askio-ai.onrender.com",
+    "https://askio-frontend.onrender.com",
+]
+DEFAULT_DEV_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
 
-@app.after_request
-def add_cors_headers(response):
-    origin = request.headers.get("Origin")
-    if origin:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Accept, Authorization"
-    return response
+def get_allowed_origins() -> list[str]:
+    """Build strict CORS origin allowlist from FRONTEND_URL without wildcard reflection."""
+    is_prod = (
+        os.getenv("FLASK_ENV", "").strip().lower() == "production"
+        or os.getenv("RENDER", "").strip().lower() == "true"
+    )
+    frontend_env = os.getenv("FRONTEND_URL", "").strip()
 
-# Lightweight per-IP sliding-window rate limiter (35 req/min)
+    if frontend_env and frontend_env != "*":
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in frontend_env.split(",")
+            if origin.strip() and origin.strip() != "*"
+        ]
+        if origins:
+            return origins
+
+    if is_prod:
+        return list(DEFAULT_PRODUCTION_ORIGINS)
+
+    return list(DEFAULT_DEV_ORIGINS)
+
+ALLOWED_ORIGINS = get_allowed_origins()
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": ALLOWED_ORIGINS,
+            "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Accept", "X-CSRF-Token", "X-Request-ID"],
+            "expose_headers": ["X-Request-ID"],
+            "supports_credentials": True,
+        }
+    },
+)
+
+# Lightweight process-local sliding-window rate limiter (35 req/min per IP)
 RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_MAX_REQUESTS = 35
-_rate_limit_buckets = defaultdict(deque)
+MAX_TRACKED_IPS = 10000
+_rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 def _get_client_ip() -> str:
     forwarded = request.headers.get("X-Forwarded-For", "")
@@ -57,10 +87,17 @@ def _get_client_ip() -> str:
     return request.remote_addr or "unknown"
 
 def _is_rate_limited(ip: str) -> bool:
-    # Skip rate limiting during local unit testing
-    if app.testing:
+    # Skip rate limiting during automated unit testing unless explicitly enabled
+    if app.testing and not app.config.get("ENFORCE_RATE_LIMIT_IN_TESTS", False):
         return False
     now = time.time()
+    if ip not in _rate_limit_buckets and len(_rate_limit_buckets) >= MAX_TRACKED_IPS:
+        stale = [k for k, dq in _rate_limit_buckets.items() if not dq or now - dq[-1] > RATE_LIMIT_WINDOW]
+        for k in stale:
+            del _rate_limit_buckets[k]
+        if len(_rate_limit_buckets) >= MAX_TRACKED_IPS:
+            _rate_limit_buckets.clear()
+
     bucket = _rate_limit_buckets[ip]
     while bucket and now - bucket[0] > RATE_LIMIT_WINDOW:
         bucket.popleft()
@@ -69,11 +106,23 @@ def _is_rate_limited(ip: str) -> bool:
     bucket.append(now)
     return False
 
+@app.before_request
+def attach_request_id():
+    incoming_id = request.headers.get("X-Request-ID", "").strip()
+    if incoming_id and _REQUEST_ID_PATTERN.match(incoming_id):
+        g.request_id = incoming_id
+    else:
+        g.request_id = uuid.uuid4().hex[:16]
+    g.request_started_at = time.perf_counter()
+
 @app.after_request
 def add_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-Request-ID"] = getattr(g, "request_id", "")
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 @app.errorhandler(413)
@@ -96,20 +145,24 @@ def health_check():
     api_key_configured = bool(os.getenv("GROQ_API_KEY", "").strip())
     model = os.getenv("GROQ_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 
+    tools_enabled = [
+        "web_search",
+        "calculate",
+        "fetch_webpage",
+        "get_weather",
+        "get_current_datetime",
+        "document_upload",
+    ]
+    if is_python_execution_enabled():
+        tools_enabled.insert(2, "execute_python")
+
     return jsonify({
         "status": "healthy",
         "service": "Askio – AI Chat Assistant API",
         "groq_configured": api_key_configured,
         "model": model,
-        "tools_enabled": [
-            "web_search",
-            "calculate",
-            "execute_python",
-            "fetch_webpage",
-            "get_weather",
-            "get_current_datetime",
-            "document_upload"
-        ]
+        "python_execution_enabled": is_python_execution_enabled(),
+        "tools_enabled": tools_enabled,
     }), 200
 
 @app.route("/api/chat", methods=["POST"])
