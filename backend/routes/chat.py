@@ -15,6 +15,7 @@ from db.repositories import (
 from db.session import session_scope
 from security.auth import require_csrf_if_authenticated
 from services.groq_service import generate_chat_response, stream_chat_events
+from services.location_service import sanitize_client_location
 
 logger = logging.getLogger("Askio.chat")
 chat_bp = Blueprint("chat", __name__)
@@ -71,7 +72,11 @@ def chat():
         client_info = data.get("client_info", {})
         if not isinstance(client_info, dict):
             client_info = {}
-        client_info["client_ip"] = client_ip
+        client_info = {
+            **client_info,
+            "location": sanitize_client_location(client_info.get("location")),
+            "client_ip": client_ip,
+        }
 
         document_context = data.get("document_context")
         if document_context is not None and not isinstance(document_context, dict):
@@ -195,7 +200,11 @@ def chat_stream():
     client_info = data.get("client_info", {})
     if not isinstance(client_info, dict):
         client_info = {}
-    client_info["client_ip"] = client_ip
+    client_info = {
+        **client_info,
+        "location": sanitize_client_location(client_info.get("location")),
+        "client_ip": client_ip,
+    }
 
     document_context = data.get("document_context")
     if document_context is not None and not isinstance(document_context, dict):
