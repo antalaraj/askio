@@ -1,6 +1,7 @@
 import hashlib
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from groq import Groq
 
@@ -67,6 +68,25 @@ class GroqCredentialManager:
         ]
 
 
+_CI_MOCK_HOSTS = frozenset({"localhost", "127.0.0.1", "host.docker.internal"})
+
+
+def _resolve_safe_base_url(raw_base_url: str, resolved_key: str) -> str:
+    """Restrict GROQ_BASE_URL to official Groq HTTPS or local/CI mock hosts."""
+    base_url = raw_base_url.strip()
+    if not base_url:
+        return ""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host == "api.groq.com":
+        return base_url
+    is_prod = os.getenv("FLASK_ENV", "development").strip().lower() == "production"
+    is_ci_mock_key = resolved_key.startswith("gsk_ci_")
+    if parsed.scheme in ("http", "https") and host in _CI_MOCK_HOSTS and (not is_prod or is_ci_mock_key):
+        return base_url
+    raise ValueError("GROQ_BASE_URL override is restricted to local development or CI mock keys.")
+
+
 def create_groq_client(
     api_key: str | None = None,
     model_override: str | None = None,
@@ -88,7 +108,7 @@ def create_groq_client(
         model = DEFAULT_MODEL
 
     timeout_s = float(os.getenv("GROQ_TIMEOUT_SECONDS", "35"))
-    base_url = os.getenv("GROQ_BASE_URL", "").strip()
+    base_url = _resolve_safe_base_url(os.getenv("GROQ_BASE_URL", ""), resolved_key)
     if base_url:
         client = client_cls(api_key=resolved_key, timeout=timeout_s, base_url=base_url)
     else:

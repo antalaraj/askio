@@ -1,6 +1,6 @@
 import os
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -8,7 +8,7 @@ from groq import APITimeoutError, AuthenticationError, RateLimitError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from ai.groq.client import GroqCredentialManager
+from ai.groq.client import GroqCredentialManager, create_groq_client
 from ai.groq.errors import normalize_groq_exception
 from ai.groq.model_capabilities import is_excluded_non_chat_model
 from ai.groq.model_registry import resolve_groq_model
@@ -95,4 +95,22 @@ def test_strict_groq_only_no_other_ai_provider_sdks():
     for pkg in forbidden:
         assert pkg not in req_text
         assert pkg not in lock_text
+
+
+def test_groq_base_url_override_restricted_to_ci_or_dev():
+    fake_cls = MagicMock()
+    # Arbitrary external base URL blocked even outside production
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_prod_key_1234567890", "GROQ_BASE_URL": "https://evil.example.com", "FLASK_ENV": "development"}):
+        with pytest.raises(ValueError):
+            create_groq_client(client_cls=fake_cls)
+
+    # Localhost mock blocked in production when using a non-CI key
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_prod_key_1234567890", "GROQ_BASE_URL": "http://127.0.0.1:18080", "FLASK_ENV": "production"}):
+        with pytest.raises(ValueError):
+            create_groq_client(client_cls=fake_cls)
+
+    # CI mock key allowed in Docker CI with FLASK_ENV=production
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_ci_mock_test_key_1234567890", "GROQ_BASE_URL": "http://host.docker.internal:18080", "FLASK_ENV": "production"}):
+        create_groq_client(client_cls=fake_cls)
+        fake_cls.assert_called_with(api_key="gsk_ci_mock_test_key_1234567890", timeout=35.0, base_url="http://host.docker.internal:18080")
 
