@@ -219,7 +219,9 @@ export default function ChatMessage({
 
   const toolsUsed = Array.isArray(message.toolsUsed) ? message.toolsUsed : [];
   const sources = Array.isArray(message.sources) ? message.sources : [];
+  const documentCitations = Array.isArray(message.documentCitations) ? message.documentCitations : [];
   const canSpeak = typeof window !== 'undefined' && 'speechSynthesis' in window;
+  const activeStreaming = isStreaming || Boolean(message.isLiveStreaming);
 
   if (!isAssistant) {
     if (isEditing) {
@@ -400,13 +402,36 @@ export default function ChatMessage({
           >
             {displayedContent}
           </ReactMarkdown>
-          {isStreaming && (
-            <span className="inline-block w-2 h-4 ml-1 align-middle bg-indigo-500 dark:bg-sky-400 rounded-xs animate-pulse" />
+          {activeStreaming && (
+            <span className="inline-block w-2 h-4 ml-1 align-middle bg-zinc-700 dark:bg-zinc-200 rounded-xs animate-pulse" />
           )}
         </div>
 
+        {/* Document Excerpt Citations (RAG) */}
+        {!activeStreaming && documentCitations.length > 0 && (
+          <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800/80 animate-fadeIn">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500 mb-2">
+              Document Citations
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {documentCitations.map((cit, idx) => (
+                <div
+                  key={`${cit.filename}-${cit.chunk_index}-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-50 dark:bg-[#1E1F20] border border-zinc-200/80 dark:border-zinc-700/70 text-xs text-zinc-700 dark:text-zinc-300 max-w-full sm:max-w-[290px]"
+                  title={cit.excerpt || cit.filename}
+                >
+                  <FileText className="w-3 h-3 shrink-0 text-zinc-500 dark:text-zinc-400" />
+                  <span className="truncate font-medium">
+                    {cit.filename} (p.{cit.page_number})
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Clickable Source Citations */}
-        {!isStreaming && sources.length > 0 && (
+        {!activeStreaming && sources.length > 0 && (
           <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800/80 animate-fadeIn">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-2">
               Sources
@@ -430,7 +455,7 @@ export default function ChatMessage({
         )}
 
         {/* ChatGPT / Claude Style Action Toolbar */}
-        {!isStreaming && (
+        {!activeStreaming && (
           <div className="flex flex-wrap items-center gap-1 mt-2.5 text-xs text-slate-400 dark:text-slate-500">
             <button
               onClick={handleCopy}

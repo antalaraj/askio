@@ -1,6 +1,7 @@
+import json
 import logging
 
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request, stream_with_context
 
 from ai.groq.errors import MissingApiKeyError, normalize_groq_exception
 from core.errors import AskioError, NotFoundError, RateLimitExceededError, ValidationError
@@ -13,7 +14,7 @@ from db.repositories import (
 )
 from db.session import session_scope
 from security.auth import require_csrf_if_authenticated
-from services.groq_service import generate_chat_response
+from services.groq_service import generate_chat_response, stream_chat_events
 
 logger = logging.getLogger("Askio.chat")
 chat_bp = Blueprint("chat", __name__)
@@ -149,9 +150,152 @@ def chat():
         return jsonify(err.to_dict(request_id=request_id)), err.status_code
 
     except Exception as e:
+        logger.exception("Unexpected server error: %s", str(e))
         err = normalize_groq_exception(e)
-        if err.status_code >= 500:
-            logger.exception("Chat route failure: %s", str(e))
-        else:
-            logger.warning("Provider/request error (%s): %s", err.code, str(e))
         return jsonify(err.to_dict(request_id=request_id)), err.status_code
+
+
+@chat_bp.route("/api/chat/stream", methods=["POST"])
+def chat_stream():
+    """
+    Server-Sent Events (SSE) chat endpoint.
+    Enforces rate limit, CSRF, input validation, and ownership BEFORE streaming,
+    and commits user+assistant turns ONLY on clean 'message_complete'.
+    """
+    client_ip = get_client_ip()
+    request_id = getattr(g, "request_id", None)
+    current_user = getattr(g, "current_user", None)
+    current_user_id = current_user.id if current_user else None
+
+    enforce_rate_limit(client_ip)
+    require_csrf_if_authenticated()
+
+    if not request.is_json:
+        raise ValidationError("Request body must be valid JSON.")
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValidationError("Malformed request payload.")
+
+    messages = data.get("messages")
+    if not isinstance(messages, list) or len(messages) == 0:
+        raise ValidationError("The 'messages' field is required and must be a non-empty array.")
+
+    latest_msg = messages[-1]
+    if not isinstance(latest_msg, dict) or not str(latest_msg.get("content", "")).strip():
+        raise ValidationError("User message content cannot be empty.")
+
+    conv_id = data.get("conversation_id")
+    session_factory = current_app.extensions.get("db_session_factory")
+    if current_user_id and conv_id and session_factory:
+        with session_scope(session_factory) as db:
+            if not get_conversation_for_user(db, current_user_id, str(conv_id)):
+                raise NotFoundError("Conversation not found.")
+
+    client_info = data.get("client_info", {})
+    if not isinstance(client_info, dict):
+        client_info = {}
+    client_info["client_ip"] = client_ip
+
+    document_context = data.get("document_context")
+    if document_context is not None and not isinstance(document_context, dict):
+        document_context = None
+
+    rag_chunks = None
+    document_id = data.get("document_id") or (
+        document_context.get("document_id") if isinstance(document_context, dict) else None
+    )
+    if document_id and session_factory:
+        if not current_user_id:
+            raise NotFoundError("Document not found.")
+        with session_scope(session_factory) as db:
+            doc_obj, rag_chunks = get_document_chunks_for_user(db, current_user_id, str(document_id))
+            if not doc_obj:
+                raise NotFoundError("Document not found.")
+            if not document_context:
+                document_context = {"filename": doc_obj.filename, "document_id": doc_obj.id}
+
+    def _format_sse(event_name: str, payload: dict) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def generate_sse():
+        for event_name, payload in stream_chat_events(
+            messages=messages,
+            client_info=client_info,
+            document_context=document_context,
+            rag_chunks=rag_chunks,
+        ):
+            if event_name == "message_start":
+                payload = {**payload, "request_id": request_id, "conversation_id": conv_id}
+                yield _format_sse(event_name, payload)
+                continue
+
+            if event_name == "message_complete":
+                # Persist DB turn ONLY when stream completed cleanly (never persist incomplete answers)
+                persisted_conv_id = conv_id
+                if session_factory:
+                    usage = payload.get("usage") or {}
+                    with session_scope(session_factory) as db:
+                        if current_user_id:
+                            conv = (
+                                get_conversation_for_user(db, current_user_id, str(conv_id))
+                                if conv_id
+                                else create_conversation(
+                                    db,
+                                    current_user_id,
+                                    title=str(latest_msg.get("content", ""))[:60],
+                                )
+                            )
+                            if conv:
+                                add_message_to_conversation(
+                                    db, conv, "user", str(latest_msg.get("content", "")).strip()
+                                )
+                                add_message_to_conversation(
+                                    db,
+                                    conv,
+                                    "assistant",
+                                    payload.get("content", ""),
+                                    tools_used=payload.get("tools_used"),
+                                    sources=payload.get("sources"),
+                                    document_citations=payload.get("document_citations"),
+                                    model_used=payload.get("model"),
+                                    status="complete",
+                                )
+                                persisted_conv_id = conv.id
+
+                        record_provider_usage(
+                            db,
+                            user_id=current_user_id,
+                            model=str(payload.get("model", "unknown")),
+                            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                            completion_tokens=int(usage.get("completion_tokens", 0)),
+                            total_tokens=int(usage.get("total_tokens", 0)),
+                            status="success",
+                        )
+
+                payload = {**payload, "conversation_id": persisted_conv_id}
+                yield _format_sse(event_name, payload)
+                continue
+
+            if event_name == "error":
+                if session_factory:
+                    with session_scope(session_factory) as db:
+                        record_provider_usage(
+                            db,
+                            user_id=current_user_id,
+                            model="unknown",
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            total_tokens=0,
+                            status="error",
+                            error_code=str(payload.get("code", "stream_error")),
+                        )
+                yield _format_sse(event_name, payload)
+                continue
+
+            yield _format_sse(event_name, payload)
+
+    resp = Response(stream_with_context(generate_sse()), mimetype="text/event-stream")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp

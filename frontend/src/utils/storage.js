@@ -7,6 +7,8 @@
 import { generateId, generateConversationTitle } from './conversationUtils.js';
 
 export const CONVERSATIONS_STORAGE_KEY = 'askanything_conversations_v1';
+export const BACKUP_STORAGE_KEY = 'askanything_conversations_backup_v1';
+export const MIGRATION_STATUS_KEY = 'askanything_migration_status_v1';
 export const LEGACY_STORAGE_KEY = 'askanything_chat_history';
 
 /**
@@ -184,5 +186,50 @@ export function saveConversationsData(data) {
     } else {
       console.error('Failed to save conversations to localStorage:', err);
     }
+  }
+}
+
+/**
+ * Create an immutable backup snapshot in LocalStorage before attempting cloud migration.
+ */
+export function createLocalBackupSnapshot() {
+  try {
+    const raw = localStorage.getItem(CONVERSATIONS_STORAGE_KEY);
+    if (!raw) return false;
+    const payload = {
+      backedUpAt: new Date().toISOString(),
+      raw: JSON.parse(raw)
+    };
+    localStorage.setItem(BACKUP_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function markLocalConversationsMigrated(importedCount = 0) {
+  try {
+    localStorage.setItem(
+      MIGRATION_STATUS_KEY,
+      JSON.stringify({
+        migratedAt: new Date().toISOString(),
+        importedCount
+      })
+    );
+  } catch {}
+}
+
+export function restoreFromLocalBackup() {
+  try {
+    const rawBackup = localStorage.getItem(BACKUP_STORAGE_KEY);
+    if (!rawBackup) return null;
+    const parsed = JSON.parse(rawBackup);
+    if (parsed?.raw && Array.isArray(parsed.raw.conversations)) {
+      saveConversationsData(parsed.raw);
+      return loadConversationsData();
+    }
+    return null;
+  } catch {
+    return null;
   }
 }

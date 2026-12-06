@@ -4,7 +4,15 @@ import { useConversations } from './hooks/useConversations';
 import { useChat } from './hooks/useChat';
 import { useTheme } from './hooks/useTheme';
 import { getClientContext, requestBrowserLocation, initLocationIfGranted } from './utils/location';
+import {
+  fetchAuthSession,
+  loginUser,
+  registerUser,
+  logoutUser,
+  syncLocalConversationsToCloud
+} from './services/authService';
 import Sidebar from './components/Sidebar';
+import AuthModal from './components/AuthModal';
 import ChatHeader from './components/ChatHeader';
 import ChatMessage from './components/ChatMessage';
 import ChatInput from './components/ChatInput';
@@ -30,6 +38,7 @@ export default function App() {
 
   const {
     messages,
+    streamingMessage,
     isLoading,
     loadingStatus,
     isUploading,
@@ -49,6 +58,15 @@ export default function App() {
     activeConversation,
     updateActiveMessages
   });
+
+  const [authUser, setAuthUser] = useState(null);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
+
+  useEffect(() => {
+    fetchAuthSession().then((sess) => {
+      if (sess.authenticated) setAuthUser(sess.user);
+    });
+  }, []);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => {
     return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
@@ -200,6 +218,8 @@ export default function App() {
         onNewChat={handleNewChat}
         onOpenRename={(conv) => setRenameTarget(conv)}
         onOpenDelete={(conv) => setDeleteTarget(conv)}
+        authUser={authUser}
+        onOpenAuth={() => setIsAuthOpen(true)}
       />
 
       {/* Main Chat Workspace */}
@@ -241,7 +261,16 @@ export default function App() {
                   />
                 ))}
 
-                {isLoading && <TypingIndicator statusText={loadingStatus} />}
+                {streamingMessage && (
+                  <ChatMessage
+                    key={streamingMessage.id}
+                    message={streamingMessage}
+                    isLoading={isLoading}
+                    isNew={false}
+                  />
+                )}
+
+                {isLoading && !streamingMessage && <TypingIndicator statusText={loadingStatus} />}
               </div>
             )}
 
@@ -311,6 +340,28 @@ export default function App() {
           }
         }}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Account & Safe Cloud Sync Modal */}
+      <AuthModal
+        isOpen={isAuthOpen}
+        onClose={() => setIsAuthOpen(false)}
+        user={authUser}
+        onLogin={async (creds) => {
+          const u = await loginUser(creds);
+          setAuthUser(u);
+          return u;
+        }}
+        onRegister={async (creds) => {
+          const u = await registerUser(creds);
+          setAuthUser(u);
+          return u;
+        }}
+        onLogout={async () => {
+          await logoutUser();
+          setAuthUser(null);
+        }}
+        onSyncLocalToCloud={syncLocalConversationsToCloud}
       />
     </div>
   );
