@@ -61,3 +61,7 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Local agent skills tooling
+.agents/
+skills-lock.json
