@@ -10,7 +10,8 @@ Never commit `.env` files containing real credentials to version control.
 | `GROQ_MODEL` | No | `qwen/qwen3.8-27b` | Default verified Groq chat/tool model ID. |
 | `GROQ_TIMEOUT_SECONDS` | No | `35` | Request timeout for Groq API calls in seconds. |
 | `GROQ_API_KEYS` | No | `""` | Optional comma-separated credential list parsed by `GroqCredentialManager`; primary `GROQ_API_KEY` is always selected first and extra keys are never rotated on `429` quota exhaustion (leave empty for single-key operation). |
-| `DATABASE_URL` | No | `sqlite:///askio.db` | SQLAlchemy URI (`postgresql+psycopg://...` recommended for production). |
+| `DATABASE_URL` | No | `sqlite:///askio.db` | Pooled SQLAlchemy URI (`postgresql+psycopg://...?sslmode=require` with least-privilege app role for Neon/Postgres). |
+| `DATABASE_URL_UNPOOLED` | No | `""` | Direct/unpooled PostgreSQL URI for Alembic migrations and `pg_dump` backups (falls back to `DATABASE_URL` if unset). |
 | `FRONTEND_URL` | Prod: **Yes** | Dev: `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated strict CORS allowlist (no wildcard `*` in production). |
 | `FLASK_ENV` | No | `development` | Set to `production` in cloud/Docker deployments (enables `Secure; SameSite=None` cookies). |
 | `FLASK_DEBUG` | No | `false` | Enables Flask Werkzeug debug mode when `true`; keep `false` outside local debugging. |

@@ -34,6 +34,7 @@ wheels/
 .env.development.local
 .env.test.local
 .env.production.local
+.neon
 
 # Local SQLite databases & pytest/mypy/ruff caches
 *.db
@@ -60,3 +61,7 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Local agent skills tooling
+.agents/
+skills-lock.json
