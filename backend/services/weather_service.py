@@ -1,6 +1,7 @@
-import re
 import logging
-from typing import Dict, Any, Optional, Tuple
+import re
+from typing import Any
+
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -39,9 +40,9 @@ WEATHER_KEYWORDS = re.compile(
 )
 
 # Per-IP cache (capped at 256 entries) so multi-user deployments never leak locations
-_ip_location_cache: Dict[str, Dict[str, Any]] = {}
+_ip_location_cache: dict[str, dict[str, Any]] = {}
 
-def get_ip_fallback_location(client_ip: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def get_ip_fallback_location(client_ip: str | None = None) -> dict[str, Any] | None:
     """Attempts to detect user's city and coordinates via IP address (supports X-Forwarded-For)."""
     # Ignore private/loopback local IPs (let ip-api use server's public IP during local dev)
     ip_key = (client_ip or "").strip()
@@ -80,7 +81,7 @@ def get_ip_fallback_location(client_ip: Optional[str] = None) -> Optional[Dict[s
 
     return None
 
-def extract_city_candidate(query: str) -> Optional[str]:
+def extract_city_candidate(query: str) -> str | None:
     """
     Extracts city candidate from queries like:
     - 'weather in ahmedabad'
@@ -117,7 +118,7 @@ def extract_city_candidate(query: str) -> Optional[str]:
 
     return None
 
-def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current Location") -> Optional[str]:
+def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current Location") -> str | None:
     """Fetch current real-time weather from Open-Meteo for given coordinates."""
     url = (
         f"https://api.open-meteo.com/v1/forecast"
@@ -163,7 +164,7 @@ def get_weather_by_coords(lat: float, lon: float, location_label: str = "Current
         logger.warning("Error fetching weather for (%f, %f): %s", lat, lon, str(e))
         return None
 
-def get_weather_by_city(city_name: str) -> Optional[str]:
+def get_weather_by_city(city_name: str) -> str | None:
     """Geocode a city and fetch its current weather from Open-Meteo."""
     cleaned = city_name.strip()
     if not cleaned or len(cleaned) < 2:
@@ -195,7 +196,7 @@ def get_weather_by_city(city_name: str) -> Optional[str]:
 
     return None
 
-def detect_and_get_weather_context(user_text: str, client_info: Optional[Dict[str, Any]] = None) -> Optional[str]:
+def detect_and_get_weather_context(user_text: str, client_info: dict[str, Any] | None = None) -> str | None:
     """
     Detects if the user query asks about weather or conditions,
     and fetches live real-time data using:

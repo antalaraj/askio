@@ -1,28 +1,30 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { sendChatMessage, checkBackendHealth, uploadDocument } from '../services/chatService';
+import { streamChatMessage, checkBackendHealth, uploadDocument } from '../services/chatService';
 import { getClientContext } from '../utils/location';
 
-/**
- * Infers a helpful live activity status message based on user prompt and attached document.
- */
+const TOOL_STATUS_LABELS = {
+  web_search: 'Searching the web...',
+  get_weather: 'Checking live weather...',
+  fetch_webpage: 'Reading webpage...',
+  calculate: 'Calculating...',
+  execute_python: 'Running Python sandbox...',
+  get_current_datetime: 'Checking current time...'
+};
+
 function inferLoadingStatus(text, hasDoc) {
-  if (hasDoc) return 'Analyzing document...';
+  if (hasDoc) return 'Searching document excerpts...';
   const lower = text.toLowerCase();
   if (/https?:\/\/\S+/.test(lower)) return 'Reading webpage...';
   if (/\b(weather|temperature|forecast|rain|climate)\b/.test(lower)) return 'Checking live weather...';
   if (/\b(latest|news|today|recent|2025|2026|who won|current|search)\b/.test(lower)) return 'Searching the web...';
   if (/\b(calculate|percent|%|sum|mean|sqrt|equation)\b/.test(lower)) return 'Calculating...';
-  if (/\b(run python|execute python|python code)\b/.test(lower)) return 'Running Python sandbox...';
   return 'Askio is thinking...';
 }
 
-/**
- * Custom hook to manage chat interaction, tool orchestration, message editing,
- * response regeneration, stop generation, and file attachments.
- */
-export function useChat({ activeConversation, updateActiveMessages }) {
+export function useChat({ activeConversation, updateActiveMessages, authUser = null, onCloudConversationCreated }) {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState('Askio is thinking...');
+  const [streamingMessage, setStreamingMessage] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
   const [attachedDocument, setAttachedDocument] = useState(null);
   const [error, setError] = useState(null);
@@ -33,7 +35,6 @@ export function useChat({ activeConversation, updateActiveMessages }) {
   const activeConversationIdRef = useRef(activeConversation?.id);
   const abortControllerRef = useRef(null);
 
-  // Abort active generation & reset transient states when switching conversations
   useEffect(() => {
     if (activeConversationIdRef.current !== activeConversation?.id) {
       activeConversationIdRef.current = activeConversation?.id;
@@ -42,6 +43,7 @@ export function useChat({ activeConversation, updateActiveMessages }) {
         abortControllerRef.current = null;
       }
       setIsLoading(false);
+      setStreamingMessage(null);
       setError(null);
       setAttachedDocument(null);
       setLatestAnimatedId(null);
@@ -49,7 +51,6 @@ export function useChat({ activeConversation, updateActiveMessages }) {
     }
   }, [activeConversation?.id]);
 
-  // Check backend health on mount
   useEffect(() => {
     let mounted = true;
     checkBackendHealth().then((health) => {
@@ -85,20 +86,15 @@ export function useChat({ activeConversation, updateActiveMessages }) {
     setAttachedDocument(null);
   }, []);
 
-  /**
-   * Stops the active AI generation cleanly.
-   */
   const stopGeneration = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
     setIsLoading(false);
+    setStreamingMessage(null);
   }, []);
 
-  /**
-   * Core helper to execute a chat completion against a specific conversation snapshot.
-   */
   const runInference = useCallback(
     async (conversationSnapshot, lastUserText) => {
       if (abortControllerRef.current) {
@@ -108,37 +104,83 @@ export function useChat({ activeConversation, updateActiveMessages }) {
       abortControllerRef.current = controller;
 
       setError(null);
+      setStreamingMessage(null);
       setLoadingStatus(inferLoadingStatus(lastUserText, Boolean(attachedDocument)));
       setIsLoading(true);
       lastFailedUserMessageRef.current = lastUserText;
 
+      const streamTools = [];
+      let streamSources = [];
+      let streamCitations = [];
+
       try {
         const clientContext = getClientContext();
-        const assistantResponse = await sendChatMessage(
+        const isServerConvId =
+          Boolean(authUser) &&
+          typeof activeConversation?.id === 'string' &&
+          !activeConversation.id.startsWith('conv-');
+
+        const assistantResponse = await streamChatMessage(
           conversationSnapshot,
           clientContext,
           attachedDocument,
-          controller.signal
+          controller.signal,
+          {
+            onToolStart: ({ tool }) => {
+              if (tool && !streamTools.includes(tool)) streamTools.push(tool);
+              setLoadingStatus(TOOL_STATUS_LABELS[tool] || `Running ${tool}...`);
+            },
+            onSource: ({ sources, document_citations }) => {
+              if (Array.isArray(sources)) streamSources = sources;
+              if (Array.isArray(document_citations)) streamCitations = document_citations;
+            },
+            onToken: (_delta, fullSoFar) => {
+              setStreamingMessage({
+                id: 'streaming-draft',
+                role: 'assistant',
+                content: fullSoFar,
+                toolsUsed: [...streamTools],
+                sources: streamSources,
+                documentCitations: streamCitations,
+                isTemporary: true,
+                isLiveStreaming: true
+              });
+            }
+          },
+          isServerConvId ? activeConversation.id : null
         );
+
+        if (
+          authUser &&
+          assistantResponse.conversationId &&
+          activeConversation?.id &&
+          assistantResponse.conversationId !== activeConversation.id &&
+          onCloudConversationCreated
+        ) {
+          onCloudConversationCreated(activeConversation.id, assistantResponse.conversationId);
+        }
 
         const assistantMessage = {
           id: `asst-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
           role: 'assistant',
           content: assistantResponse.content,
           sources: assistantResponse.sources || [],
+          documentCitations: assistantResponse.documentCitations || [],
           toolsUsed: assistantResponse.toolsUsed || [],
           timestamp: new Date().toISOString()
         };
 
+        // Commit to history ONLY after full message_complete arrives
+        setStreamingMessage(null);
         const finalConversation = [...conversationSnapshot, assistantMessage];
-        setLatestAnimatedId(assistantMessage.id);
+        setLatestAnimatedId(null);
         updateActiveMessages(finalConversation);
 
         lastFailedUserMessageRef.current = null;
         setError(null);
       } catch (err) {
+        setStreamingMessage(null);
         if (err.isAborted) {
-          // User pressed Stop: exit silently without error banner
           return;
         }
         console.error('Chat error:', err);
@@ -154,12 +196,9 @@ export function useChat({ activeConversation, updateActiveMessages }) {
         }
       }
     },
-    [attachedDocument, updateActiveMessages]
+    [attachedDocument, updateActiveMessages, authUser, activeConversation?.id, onCloudConversationCreated]
   );
 
-  /**
-   * Send a new user message.
-   */
   const sendMessage = useCallback(
     async (userText) => {
       const trimmed = userText.trim();
@@ -181,9 +220,6 @@ export function useChat({ activeConversation, updateActiveMessages }) {
     [messages, isLoading, attachedDocument, updateActiveMessages, runInference]
   );
 
-  /**
-   * Edit an existing user message, branch from that point, and regenerate the response.
-   */
   const editUserMessage = useCallback(
     async (messageId, newContent) => {
       const trimmed = (newContent || '').trim();
@@ -206,9 +242,6 @@ export function useChat({ activeConversation, updateActiveMessages }) {
     [messages, isLoading, updateActiveMessages, runInference]
   );
 
-  /**
-   * Regenerate an assistant response from the preceding user prompt.
-   */
   const regenerateResponse = useCallback(
     async (assistantMessageId) => {
       if (isLoading) return;
@@ -226,9 +259,6 @@ export function useChat({ activeConversation, updateActiveMessages }) {
     [messages, isLoading, updateActiveMessages, runInference]
   );
 
-  /**
-   * Retry the last failed request.
-   */
   const retryLastMessage = useCallback(() => {
     const lastMsg = lastFailedUserMessageRef.current || (error && error.lastUserMessage);
     if (lastMsg && !isLoading) {
@@ -242,6 +272,7 @@ export function useChat({ activeConversation, updateActiveMessages }) {
 
   return {
     messages,
+    streamingMessage,
     isLoading,
     loadingStatus,
     isUploading,

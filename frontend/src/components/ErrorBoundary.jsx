@@ -39,7 +39,7 @@ export default class ErrorBoundary extends React.Component {
           <button
             type="button"
             onClick={this.handleReload}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm cursor-pointer transition-colors"
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-zinc-900 dark:bg-white hover:bg-zinc-700 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-sm font-semibold shadow-sm cursor-pointer transition-colors"
           >
             <RotateCcw className="w-4 h-4" />
             <span>Reload Askio</span>

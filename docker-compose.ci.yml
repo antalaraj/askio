@@ -1,0 +1,7 @@
+services:
+  backend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      GROQ_BASE_URL: http://host.docker.internal:18080
+      GROQ_API_KEY: gsk_ci_mock_test_key_1234567890

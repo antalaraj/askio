@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { SquarePen, PanelLeftClose, Search, X } from 'lucide-react';
+import { SquarePen, PanelLeftClose, Search, X, User } from 'lucide-react';
 import { AskioLogoIcon, AskioWordmark } from './AskioLogo';
 import ConversationItem from './ConversationItem';
 import { groupConversationsByDate } from '../utils/conversationUtils';
@@ -12,7 +12,9 @@ export default function Sidebar({
   onSelectConversation,
   onNewChat,
   onOpenRename,
-  onOpenDelete
+  onOpenDelete,
+  authUser,
+  onOpenAuth
 }) {
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -140,15 +142,29 @@ export default function Sidebar({
           )}
         </div>
 
-        {/* Minimalist Footer */}
-        <div className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-200/70 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500" />
-            <span className="font-medium text-slate-700 dark:text-slate-300">Askio AI</span>
+        {/* Minimalist Footer & Account Sync */}
+        <div className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-200/70 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+            <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
+              {authUser ? authUser.name : 'Askio AI'}
+            </span>
           </div>
-          <span className="px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-[#282A2C] text-[10px] font-medium text-slate-600 dark:text-slate-300">
-            Tools Ready
-          </span>
+          {onOpenAuth ? (
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-200/70 dark:bg-[#282A2C] hover:bg-zinc-300/70 dark:hover:bg-[#333537] text-[10px] font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer shrink-0"
+              title="Account & Cloud Sync"
+            >
+              <User className="w-3 h-3" />
+              <span>{authUser ? 'Synced' : 'Sign in'}</span>
+            </button>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-[#282A2C] text-[10px] font-medium text-slate-600 dark:text-slate-300">
+              Tools Ready
+            </span>
+          )}
         </div>
       </aside>
     </>

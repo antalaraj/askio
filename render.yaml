@@ -5,12 +5,18 @@ services:
     env: python
     rootDir: backend
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 2 --threads 4 --timeout 90
+    buildCommand: pip install -c requirements.lock -r requirements.txt
+    startCommand: alembic upgrade head && gunicorn -c gunicorn.conf.py app:app
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: FLASK_ENV
+        value: production
+      - key: ENABLE_PYTHON_EXECUTION
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
@@ -18,14 +24,14 @@ services:
       - key: TAVILY_API_KEY
         sync: false
       - key: FRONTEND_URL
-        value: "*"
+        value: "https://askio-ai.onrender.com,https://askio-frontend.onrender.com"
 
   # Frontend Static Site (React + Vite)
   - type: web
     name: askio-frontend
     env: static
     rootDir: frontend
-    buildCommand: npm install && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     staticPublishPath: dist
     routes:
       - type: rewrite
