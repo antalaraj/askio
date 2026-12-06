@@ -42,6 +42,7 @@ wheels/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.pip_audit_cache/
 
 # Logs
 npm-debug.log*
