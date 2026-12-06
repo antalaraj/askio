@@ -13,11 +13,14 @@ Never commit `.env` files containing real credentials to version control.
 | `DATABASE_URL` | No | `sqlite:///askio.db` | SQLAlchemy URI (`postgresql+psycopg://...` recommended for production). |
 | `FRONTEND_URL` | Prod: **Yes** | Dev: `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated strict CORS allowlist (no wildcard `*` in production). |
 | `FLASK_ENV` | No | `development` | Set to `production` in cloud/Docker deployments (enables `Secure; SameSite=None` cookies). |
+| `FLASK_DEBUG` | No | `false` | Enables Flask Werkzeug debug mode when `true`; keep `false` outside local debugging. |
 | `ENABLE_PYTHON_EXECUTION` | No | `false` | Must remain `false` unless running in a container/gVisor sandbox. |
 | `TAVILY_API_KEY` | No | `""` | Optional Tavily Search key (zero-cost DuckDuckGo/RSS/Wikipedia work without it). |
 | `RATE_LIMIT_WINDOW_S` | No | `60` | Per-worker sliding-window duration in seconds. |
 | `RATE_LIMIT_MAX_REQUESTS` | No | `35` | Max requests per IP per window per worker. |
 | `PORT` | No | `5000` | HTTP server port. |
+| `WEB_CONCURRENCY` | No | `2` | Gunicorn worker process count (used by `gunicorn.conf.py`). |
+| `GUNICORN_THREADS` | No | `4` | Gunicorn threads per gthread worker (used by `gunicorn.conf.py`). |
 
 ## Frontend (`frontend/.env`)
 
