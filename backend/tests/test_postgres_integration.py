@@ -19,6 +19,7 @@ from alembic import command
 from app import create_app
 
 TEST_PG_URL = os.getenv("TEST_DATABASE_URL", "").strip()
+TEST_PG_UNPOOLED_URL = os.getenv("TEST_DATABASE_URL_UNPOOLED", "").strip() or TEST_PG_URL
 
 pytestmark = pytest.mark.skipif(
     not TEST_PG_URL or not TEST_PG_URL.startswith("postgresql"),
@@ -32,7 +33,9 @@ def pg_app():
     cfg = Config(os.path.join(backend_dir, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
     old_db_env = os.environ.get("DATABASE_URL")
+    old_unpooled_env = os.environ.get("DATABASE_URL_UNPOOLED")
     os.environ["DATABASE_URL"] = TEST_PG_URL
+    os.environ["DATABASE_URL_UNPOOLED"] = TEST_PG_UNPOOLED_URL
     try:
         command.downgrade(cfg, "base")
         command.upgrade(cfg, "head")
@@ -41,8 +44,23 @@ def pg_app():
             os.environ.pop("DATABASE_URL", None)
         else:
             os.environ["DATABASE_URL"] = old_db_env
+        if old_unpooled_env is None:
+            os.environ.pop("DATABASE_URL_UNPOOLED", None)
+        else:
+            os.environ["DATABASE_URL_UNPOOLED"] = old_unpooled_env
 
-    return create_app({"TESTING": True, "DATABASE_URL": TEST_PG_URL})
+    app_instance = create_app({"TESTING": True, "DATABASE_URL": TEST_PG_URL})
+    yield app_instance
+
+    # Clean synthetic integration test users when executed against persistent dev DB
+    from sqlalchemy import text
+
+    from db.session import session_scope
+
+    with session_scope(app_instance.extensions["db_session_factory"]) as db:
+        db.execute(text("DELETE FROM documents WHERE user_id IN (SELECT id FROM users WHERE email IN ('pg_alice@example.com', 'pg_bob@example.com'))"))
+        db.execute(text("DELETE FROM provider_usage WHERE user_id IN (SELECT id FROM users WHERE email IN ('pg_alice@example.com', 'pg_bob@example.com'))"))
+        db.execute(text("DELETE FROM users WHERE email IN ('pg_alice@example.com', 'pg_bob@example.com')"))
 
 
 @patch("services.groq_service.Groq")

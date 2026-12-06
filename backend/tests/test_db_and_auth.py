@@ -233,3 +233,31 @@ def test_session_expiry_and_login_rate_limiting(isolated_app):
         auth_limiter.clear()
         isolated_app.config["ENFORCE_RATE_LIMIT_IN_TESTS"] = False
 
+
+def test_neon_url_normalization_and_pooling_policy():
+    from core.config import normalize_database_url
+    from db.session import build_engine
+
+    # SQLite default remains intact
+    assert normalize_database_url("") == "sqlite:///askio.db"
+    assert normalize_database_url("sqlite:///custom.db") == "sqlite:///custom.db"
+
+    # Both postgres:// and postgresql:// normalize to psycopg3 + sslmode=require for Neon
+    pooled = normalize_database_url("postgresql://user:pass@ep-demo-pooler.ap-southeast-1.aws.neon.tech/askio_dev")
+    assert pooled.startswith("postgresql+psycopg://")
+    assert "sslmode=require" in pooled
+
+    legacy = normalize_database_url("postgres://user:pass@ep-demo.ap-southeast-1.aws.neon.tech/askio_dev?sslmode=require")
+    assert legacy.startswith("postgresql+psycopg://")
+    assert legacy.count("sslmode=require") == 1
+
+    # Inspect build_engine options for Neon pooled URL without opening a live socket
+    with patch("db.session.create_engine") as mock_create_engine:
+        build_engine("postgresql://u:p@ep-demo-pooler.ap-southeast-1.aws.neon.tech/askio_dev")
+        _, kwargs = mock_create_engine.call_args
+        assert kwargs["pool_pre_ping"] is True
+        assert kwargs["pool_recycle"] == 240
+        assert kwargs["connect_args"]["connect_timeout"] == 15
+        assert kwargs["connect_args"]["prepare_threshold"] is None
+
+

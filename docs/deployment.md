@@ -30,5 +30,6 @@ gunzip -c ./backups/askio_pg_YYYYMMDD_HHMMSS.sql.gz | docker compose exec -T pos
 3. **Render Free PostgreSQL:** **Expires 30 days after creation** (14-day grace period, permanently deleted on day 44, 1 GB cap, zero automated backups).
 
 ### Mitigations
-- Configure `DATABASE_URL` in Render's environment dashboard pointing to an external free-tier PostgreSQL provider (e.g., Neon or Supabase free tier) if long-term cloud persistence is needed beyond 30 days, OR rely on browser `localStorage` + JSON backup exports for guest usage.
+- Configure `DATABASE_URL` (pooled, least-privilege application role with `?sslmode=require`) and `DATABASE_URL_UNPOOLED` (direct owner URL for `alembic upgrade head` and `pg_dump` backups) pointing to an external free-tier PostgreSQL provider (such as Neon Free tier: `1 GB`/project, `100` CU-hours/month, 5-min scale-to-zero, zero 30-day expiration) if cloud persistence is needed beyond Render's 30-day Postgres expiration.
+- Keep `sqlite:///askio.db` as the fallback when `DATABASE_URL` is unset for local zero-config runs.
 - Keep `ENABLE_PYTHON_EXECUTION=false` in `render.yaml` (`512 MB` shared containers lack OS sandbox isolation).

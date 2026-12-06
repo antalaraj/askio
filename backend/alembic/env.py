@@ -1,13 +1,15 @@
-from logging.config import fileConfig
 import os
+from logging.config import fileConfig
 
-from alembic import context
+from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
-from core.config import load_settings
-from db.base import Base
 import db.models  # noqa: F401
+from alembic import context
+from core.config import load_settings, normalize_database_url
+from db.base import Base
 
+load_dotenv()
 config = context.config
 
 if config.config_file_name is not None:
@@ -17,13 +19,15 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
+    """Prefer direct DATABASE_URL_UNPOOLED for DDL/migrations, falling back to DATABASE_URL."""
+    unpooled = os.getenv("DATABASE_URL_UNPOOLED", "").strip()
+    if unpooled:
+        return normalize_database_url(unpooled)
     env_url = os.getenv("DATABASE_URL", "").strip()
     if env_url:
-        if env_url.startswith("postgres://"):
-            return env_url.replace("postgres://", "postgresql+psycopg://", 1)
-        return env_url
+        return normalize_database_url(env_url)
     cfg_url = config.get_main_option("sqlalchemy.url")
-    return cfg_url or load_settings().database_url
+    return normalize_database_url(cfg_url) if cfg_url else load_settings().database_url
 
 
 def run_migrations_offline() -> None:

@@ -1,6 +1,7 @@
 import os
 import re
 from dataclasses import dataclass
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 _SECRET_PATTERN = re.compile(r"(gsk_[A-Za-z0-9]{10,}|tvly-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]+)")
 
@@ -22,6 +23,31 @@ def redact_secrets(text: str) -> str:
     return _SECRET_PATTERN.sub("[REDACTED]", text)
 
 
+def normalize_database_url(raw_url: str | None) -> str:
+    """
+    Normalize SQLAlchemy database URIs for SQLite or PostgreSQL (psycopg v3).
+    Enforces sslmode=require for Neon hosts and preserves SQLite as local default.
+    """
+    url = (raw_url or "").strip()
+    if not url:
+        return "sqlite:///askio.db"
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+    if url.startswith("postgresql"):
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host.endswith(".neon.tech"):
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            if "sslmode" not in qs:
+                qs["sslmode"] = ["require"]
+                new_query = urlencode([(k, v) for k, vals in qs.items() for v in vals])
+                url = urlunparse(parsed._replace(query=new_query))
+    return url
+
+
 @dataclass(frozen=True)
 class AppSettings:
     flask_env: str
@@ -32,6 +58,7 @@ class AppSettings:
     tavily_api_key: str
     enable_python_execution: bool
     database_url: str
+    database_url_unpooled: str
     secret_key: str
     allowed_origins: tuple[str, ...]
     rate_limit_window_s: int
@@ -60,10 +87,9 @@ def load_settings() -> AppSettings:
     else:
         allowed_origins = DEFAULT_DEV_ORIGINS
 
-    default_db = "sqlite:///askio.db"
-    raw_db_url = os.getenv("DATABASE_URL", "").strip() or default_db
-    if raw_db_url.startswith("postgres://"):
-        raw_db_url = raw_db_url.replace("postgres://", "postgresql+psycopg://", 1)
+    database_url = normalize_database_url(os.getenv("DATABASE_URL", ""))
+    raw_unpooled = os.getenv("DATABASE_URL_UNPOOLED", "").strip()
+    database_url_unpooled = normalize_database_url(raw_unpooled) if raw_unpooled else ""
 
     return AppSettings(
         flask_env=flask_env,
@@ -74,7 +100,8 @@ def load_settings() -> AppSettings:
         tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
         enable_python_execution=os.getenv("ENABLE_PYTHON_EXECUTION", "false").strip().lower()
         in ("true", "1", "yes"),
-        database_url=raw_db_url,
+        database_url=database_url,
+        database_url_unpooled=database_url_unpooled,
         secret_key=os.getenv("SECRET_KEY", "").strip(),
         allowed_origins=allowed_origins,
         rate_limit_window_s=int(os.getenv("RATE_LIMIT_WINDOW_S", "60")),
