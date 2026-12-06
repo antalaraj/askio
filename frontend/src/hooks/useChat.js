@@ -21,7 +21,7 @@ function inferLoadingStatus(text, hasDoc) {
   return 'Askio is thinking...';
 }
 
-export function useChat({ activeConversation, updateActiveMessages }) {
+export function useChat({ activeConversation, updateActiveMessages, authUser = null, onCloudConversationCreated }) {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStatus, setLoadingStatus] = useState('Askio is thinking...');
   const [streamingMessage, setStreamingMessage] = useState(null);
@@ -115,6 +115,11 @@ export function useChat({ activeConversation, updateActiveMessages }) {
 
       try {
         const clientContext = getClientContext();
+        const isServerConvId =
+          Boolean(authUser) &&
+          typeof activeConversation?.id === 'string' &&
+          !activeConversation.id.startsWith('conv-');
+
         const assistantResponse = await streamChatMessage(
           conversationSnapshot,
           clientContext,
@@ -141,8 +146,19 @@ export function useChat({ activeConversation, updateActiveMessages }) {
                 isLiveStreaming: true
               });
             }
-          }
+          },
+          isServerConvId ? activeConversation.id : null
         );
+
+        if (
+          authUser &&
+          assistantResponse.conversationId &&
+          activeConversation?.id &&
+          assistantResponse.conversationId !== activeConversation.id &&
+          onCloudConversationCreated
+        ) {
+          onCloudConversationCreated(activeConversation.id, assistantResponse.conversationId);
+        }
 
         const assistantMessage = {
           id: `asst-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -180,7 +196,7 @@ export function useChat({ activeConversation, updateActiveMessages }) {
         }
       }
     },
-    [attachedDocument, updateActiveMessages]
+    [attachedDocument, updateActiveMessages, authUser, activeConversation?.id, onCloudConversationCreated]
   );
 
   const sendMessage = useCallback(

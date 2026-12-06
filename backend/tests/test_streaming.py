@@ -110,3 +110,84 @@ def test_sse_stream_error_discards_incomplete_answer(mock_groq_cls, stream_app):
     # Incomplete turn must NOT be persisted in DB!
     convs = client.get("/api/conversations").get_json()["conversations"]
     assert len(convs[0]["messages"]) == 0
+
+
+def _make_delta_chunk(content=None, tool_calls=None, usage=None):
+    chunk = MagicMock()
+    chunk.usage = usage
+    delta = MagicMock()
+    delta.content = content
+    delta.tool_calls = tool_calls
+    choice = MagicMock()
+    choice.delta = delta
+    chunk.choices = [choice]
+    return chunk
+
+
+@patch("services.groq_service.Groq")
+def test_sse_real_chunk_iterator_tool_assembly_and_disconnect_guard(mock_groq_cls, stream_app):
+    client = stream_app.test_client()
+    csrf = client.post(
+        "/api/auth/register", json={"email": "sse_chunks@example.com", "password": "Password123!"}
+    ).get_json()["csrf_token"]
+
+    conv_id = client.post(
+        "/api/conversations", json={"title": "Live Chunks"}, headers={"X-CSRF-Token": csrf}
+    ).get_json()["conversation"]["id"]
+
+    # Iteration 0 yields delta tool_call chunks; iteration 1 yields live token deltas
+    tc_delta_1 = MagicMock()
+    tc_delta_1.index = 0
+    tc_delta_1.id = "call_calc_1"
+    tc_delta_1.function = MagicMock(name="calculate", arguments='{"expression": ')
+    tc_delta_1.function.name = "calculate"
+
+    tc_delta_2 = MagicMock()
+    tc_delta_2.index = 0
+    tc_delta_2.id = None
+    tc_delta_2.function = MagicMock()
+    tc_delta_2.function.name = None
+    tc_delta_2.function.arguments = '"25% of 80,000"}'
+
+    usage_obj = MagicMock(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    mock_inst = MagicMock()
+    mock_inst.chat.completions.create.side_effect = [
+        iter([_make_delta_chunk(tool_calls=[tc_delta_1]), _make_delta_chunk(tool_calls=[tc_delta_2])]),
+        iter([_make_delta_chunk(content="25% is "), _make_delta_chunk(content="20,000.", usage=usage_obj)]),
+    ]
+    mock_groq_cls.return_value = mock_inst
+
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test1234567890"}):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"messages": [{"role": "user", "content": "What is 25% of 80,000?"}], "conversation_id": conv_id},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.data)
+
+    names = [e[0] for e in events]
+    assert "tool_start" in names
+    assert "tool_result" in names
+    assert events[-1][0] == "message_complete"
+    assert events[-1][1]["content"] == "25% is 20,000."
+    assert events[-1][1]["tools_used"] == ["calculate"]
+
+    # Now test early client GeneratorExit disconnect directly on stream_chat_events
+    from services.chat_service import stream_chat_events
+
+    mock_inst.chat.completions.create.side_effect = [
+        iter([_make_delta_chunk(content="Hello "), _make_delta_chunk(content="world!")])
+    ]
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test1234567890"}):
+        gen = stream_chat_events([{"role": "user", "content": "Disconnect test"}], groq_client_cls=mock_groq_cls)
+        ev1 = next(gen)
+        assert ev1[0] == "message_start"
+        ev2 = next(gen)
+        assert ev2[0] == "token"
+        gen.close()  # Simulate browser socket disconnect mid-stream (raises GeneratorExit)
+
+    # Disconnected stream never adds extra messages beyond the earlier completed turn (2 messages total)
+    convs = client.get("/api/conversations").get_json()["conversations"]
+    assert len(convs[0]["messages"]) == 2
+

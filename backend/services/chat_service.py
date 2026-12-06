@@ -282,71 +282,127 @@ def stream_chat_events(
     if doc_citations:
         yield ("source", {"sources": [], "document_citations": doc_citations})
 
-    def _call_groq_sync(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
+    def _call_groq_stream_or_sync(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
         nonlocal model, capability
         kwargs = build_chat_completion_kwargs(
             messages=msgs,
             model=model,
             tools=active_tools if (use_tools and active_tools) else None,
             tool_choice=tool_choice_override,
-            stream=False,
+            stream=capability.supports_streaming,
             max_tokens=min(2048, capability.max_output_tokens),
         )
         return call_with_bounded_retry(lambda: client.chat.completions.create(**kwargs), max_retries=2, base_delay_s=0.4)
 
     try:
-        # Phase 1: Controlled tool-execution loop (synchronously resolved before streaming text)
-        precomputed_reply: str | None = None
+        # Phase 1: True Groq streaming loop supporting both live token streaming and tool-call assembly
+        full_text = ""
+        sources_emitted = False
+
         for iteration in range(MAX_TOOL_ITERATIONS):
             if time.monotonic() - started_at > stream_deadline_s:
                 raise TimeoutError("Stream deadline exceeded during tool orchestration.")
 
             tc_mode = initial_tool_choice if iteration == 0 else "auto"
-            # If tools aren't forced on iteration 0 and model supports streaming, stream directly
-            should_stream_now = (
-                capability.supports_streaming
-                and (iteration > 0 or tc_mode == "auto")
-                and not capability.supports_tools
-            )
-            if should_stream_now:
-                break
-
-            completion = _call_groq_sync(
+            raw_resp = _call_groq_stream_or_sync(
                 loop_messages,
                 use_tools=capability.supports_tools,
                 tool_choice_override=tc_mode,
             )
-            u = extract_usage(completion)
-            for key in total_usage:
-                total_usage[key] += u.get(key, 0)
 
-            if not completion.choices:
-                raise RuntimeError("Received empty choices list from Groq API.")
+            assembled_text_parts: list[str] = []
+            tool_call_accum: dict[int, dict[str, str]] = {}
 
-            msg = completion.choices[0].message
-            if msg.tool_calls and capability.supports_tools:
+            # Compatibility path for synchronous completion objects (e.g. non-stream models or unit test mocks)
+            choices_attr = getattr(raw_resp, "choices", None)
+            if isinstance(choices_attr, list):
+                u = extract_usage(raw_resp)
+                for key in total_usage:
+                    total_usage[key] += u.get(key, 0)
+                if not choices_attr:
+                    raise RuntimeError("Received empty choices list from Groq API.")
+                msg = choices_attr[0].message
+                if getattr(msg, "tool_calls", None) and capability.supports_tools:
+                    for idx, tc in enumerate(msg.tool_calls):
+                        tool_call_accum[idx] = {
+                            "id": tc.id,
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments or "{}",
+                        }
+                else:
+                    msg_text = extract_message_text(msg)
+                    words = msg_text.split(" ")
+                    step = 4
+                    for i in range(0, len(words), step):
+                        piece = " ".join(words[i : i + step])
+                        if i + step < len(words):
+                            piece += " "
+                        if piece:
+                            assembled_text_parts.append(piece)
+                            yield ("token", {"delta": piece})
+            else:
+                # Real Groq token & tool-call delta stream
+                try:
+                    for chunk in raw_resp:
+                        if time.monotonic() - started_at > stream_deadline_s:
+                            raise TimeoutError("Stream deadline exceeded.")
+                        if getattr(chunk, "usage", None):
+                            u = extract_usage(chunk)
+                            for key in total_usage:
+                                total_usage[key] += u.get(key, 0)
+                        c_list = getattr(chunk, "choices", None) or []
+                        if not c_list:
+                            continue
+                        delta_obj = getattr(c_list[0], "delta", None)
+                        if not delta_obj:
+                            continue
+
+                        delta_tool_calls = getattr(delta_obj, "tool_calls", None)
+                        if delta_tool_calls and capability.supports_tools:
+                            for dtc in delta_tool_calls:
+                                tc_idx = int(getattr(dtc, "index", 0) or 0)
+                                entry = tool_call_accum.setdefault(
+                                    tc_idx, {"id": f"call_{iteration}_{tc_idx}", "name": "", "arguments": ""}
+                                )
+                                if getattr(dtc, "id", None):
+                                    entry["id"] = dtc.id
+                                fn_obj = getattr(dtc, "function", None)
+                                if fn_obj:
+                                    if getattr(fn_obj, "name", None):
+                                        entry["name"] += fn_obj.name
+                                    if getattr(fn_obj, "arguments", None):
+                                        entry["arguments"] += fn_obj.arguments
+
+                        delta_text = getattr(delta_obj, "content", None) or ""
+                        if delta_text and not tool_call_accum:
+                            assembled_text_parts.append(delta_text)
+                            yield ("token", {"delta": delta_text})
+                finally:
+                    close_fn = getattr(raw_resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            if tool_call_accum and capability.supports_tools:
+                ordered_calls = [tool_call_accum[k] for k in sorted(tool_call_accum)]
                 loop_messages.append(
                     {
                         "role": "assistant",
-                        "content": msg.content or "",
+                        "content": "",
                         "tool_calls": [
                             {
-                                "id": tc.id,
+                                "id": tc["id"],
                                 "type": "function",
-                                "function": {
-                                    "name": tc.function.name,
-                                    "arguments": tc.function.arguments,
-                                },
+                                "function": {"name": tc["name"], "arguments": tc["arguments"]},
                             }
-                            for tc in msg.tool_calls
+                            for tc in ordered_calls
                         ],
                     }
                 )
 
-                for tc in msg.tool_calls:
-                    fn_name = tc.function.name
+                for tc in ordered_calls:
+                    fn_name = tc["name"]
                     try:
-                        fn_args = json.loads(tc.function.arguments or "{}")
+                        fn_args = json.loads(tc["arguments"] or "{}")
                     except json.JSONDecodeError:
                         fn_args = {}
 
@@ -358,72 +414,55 @@ def stream_chat_events(
                     loop_messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc.id,
+                            "tool_call_id": tc["id"],
                             "content": wrap_untrusted_tool_output(raw_output),
                         }
                     )
                     yield ("tool_result", {"tool": fn_name, "status": "ok"})
                 continue
 
-            # Model answered without further tool calls
-            precomputed_reply = extract_message_text(msg)
+            full_text = "".join(assembled_text_parts).strip()
             break
+        else:
+            # Max iterations reached: stream final response without tools
+            final_resp = _call_groq_stream_or_sync(loop_messages, use_tools=False)
+            final_parts: list[str] = []
+            choices_attr = getattr(final_resp, "choices", None)
+            if isinstance(choices_attr, list):
+                u = extract_usage(final_resp)
+                for key in total_usage:
+                    total_usage[key] += u.get(key, 0)
+                if choices_attr:
+                    txt = extract_message_text(choices_attr[0].message)
+                    if txt:
+                        final_parts.append(txt)
+                        yield ("token", {"delta": txt})
+            else:
+                try:
+                    for chunk in final_resp:
+                        if time.monotonic() - started_at > stream_deadline_s:
+                            raise TimeoutError("Stream deadline exceeded.")
+                        if getattr(chunk, "usage", None):
+                            u = extract_usage(chunk)
+                            for key in total_usage:
+                                total_usage[key] += u.get(key, 0)
+                        c_list = getattr(chunk, "choices", None) or []
+                        if not c_list:
+                            continue
+                        delta_obj = getattr(c_list[0], "delta", None)
+                        delta_text = getattr(delta_obj, "content", None) or ""
+                        if delta_text:
+                            final_parts.append(delta_text)
+                            yield ("token", {"delta": delta_text})
+                finally:
+                    close_fn = getattr(final_resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            full_text = "".join(final_parts).strip()
 
         deduped_sources = deduplicate_sources(collected_sources)
-        if deduped_sources:
+        if deduped_sources and not sources_emitted:
             yield ("source", {"sources": deduped_sources, "document_citations": doc_citations})
-
-        full_text = ""
-        if precomputed_reply is not None:
-            # Emit chunked tokens smoothly when tool loop produced the completed text, OR stream final turn if needed
-            full_text = precomputed_reply
-            words = full_text.split(" ")
-            step = 4
-            for i in range(0, len(words), step):
-                if time.monotonic() - started_at > stream_deadline_s:
-                    raise TimeoutError("Stream deadline exceeded.")
-                piece = " ".join(words[i : i + step])
-                if i + step < len(words):
-                    piece += " "
-                if piece:
-                    yield ("token", {"delta": piece})
-        else:
-            # Real token streaming from Groq API
-            stream_kwargs = build_chat_completion_kwargs(
-                messages=loop_messages,
-                model=model,
-                tools=None,
-                stream=True,
-                max_tokens=min(2048, capability.max_output_tokens),
-            )
-            stream_iter = call_with_bounded_retry(
-                lambda: client.chat.completions.create(**stream_kwargs),
-                max_retries=2,
-                base_delay_s=0.4,
-            )
-            parts: list[str] = []
-            try:
-                for chunk in stream_iter:
-                    if time.monotonic() - started_at > stream_deadline_s:
-                        raise TimeoutError("Stream deadline exceeded.")
-                    if getattr(chunk, "usage", None):
-                        u = extract_usage(chunk)
-                        for key in total_usage:
-                            total_usage[key] += u.get(key, 0)
-                    choices = getattr(chunk, "choices", None) or []
-                    if not choices:
-                        continue
-                    delta_obj = getattr(choices[0], "delta", None)
-                    delta_text = getattr(delta_obj, "content", None) or ""
-                    if delta_text:
-                        parts.append(delta_text)
-                        yield ("token", {"delta": delta_text})
-            finally:
-                close_fn = getattr(stream_iter, "close", None)
-                if callable(close_fn):
-                    close_fn()
-
-            full_text = "".join(parts).strip()
 
         GLOBAL_USAGE_TRACKER.record_success(
             prompt_tokens=total_usage["prompt_tokens"],

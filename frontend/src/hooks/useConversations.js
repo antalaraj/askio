@@ -152,6 +152,27 @@ export function useConversations() {
     });
   }, []);
 
+  const replaceConversations = useCallback((cloudConvs) => {
+    if (!Array.isArray(cloudConvs) || cloudConvs.length === 0) return;
+    setData((prev) => {
+      const nextActive = cloudConvs.some((c) => c.id === prev.activeConversationId)
+        ? prev.activeConversationId
+        : cloudConvs[0].id;
+      return {
+        conversations: cloudConvs,
+        activeConversationId: nextActive
+      };
+    });
+  }, []);
+
+  const reassignActiveConversationId = useCallback((oldId, newId) => {
+    if (!oldId || !newId || oldId === newId) return;
+    setData((prev) => ({
+      conversations: prev.conversations.map((c) => (c.id === oldId ? { ...c, id: newId } : c)),
+      activeConversationId: prev.activeConversationId === oldId ? newId : prev.activeConversationId
+    }));
+  }, []);
+
   return {
     conversations,
     activeConversationId,
@@ -160,6 +181,8 @@ export function useConversations() {
     selectConversation,
     updateActiveMessages,
     renameConversation,
-    deleteConversation
+    deleteConversation,
+    replaceConversations,
+    reassignActiveConversationId
   };
 }

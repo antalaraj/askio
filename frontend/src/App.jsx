@@ -6,10 +6,13 @@ import { useTheme } from './hooks/useTheme';
 import { getClientContext, requestBrowserLocation, initLocationIfGranted } from './utils/location';
 import {
   fetchAuthSession,
+  fetchCloudConversations,
   loginUser,
   registerUser,
   logoutUser,
-  syncLocalConversationsToCloud
+  syncLocalConversationsToCloud,
+  deleteCloudConversation,
+  renameCloudConversation
 } from './services/authService';
 import Sidebar from './components/Sidebar';
 import AuthModal from './components/AuthModal';
@@ -33,8 +36,13 @@ export default function App() {
     selectConversation,
     updateActiveMessages,
     renameConversation,
-    deleteConversation
+    deleteConversation,
+    replaceConversations,
+    reassignActiveConversationId
   } = useConversations();
+
+  const [authUser, setAuthUser] = useState(null);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
 
   const {
     messages,
@@ -56,17 +64,22 @@ export default function App() {
     removeAttachedDocument
   } = useChat({
     activeConversation,
-    updateActiveMessages
+    updateActiveMessages,
+    authUser,
+    onCloudConversationCreated: reassignActiveConversationId
   });
 
-  const [authUser, setAuthUser] = useState(null);
-  const [isAuthOpen, setIsAuthOpen] = useState(false);
-
   useEffect(() => {
-    fetchAuthSession().then((sess) => {
-      if (sess.authenticated) setAuthUser(sess.user);
+    fetchAuthSession().then(async (sess) => {
+      if (sess.authenticated) {
+        setAuthUser(sess.user);
+        try {
+          const cloudConvs = await fetchCloudConversations();
+          if (cloudConvs.length > 0) replaceConversations(cloudConvs);
+        } catch {}
+      }
     });
-  }, []);
+  }, [replaceConversations]);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => {
     return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
@@ -320,9 +333,12 @@ export default function App() {
       <RenameDialog
         isOpen={Boolean(renameTarget)}
         currentTitle={renameTarget?.title}
-        onSave={(newTitle) => {
+        onSave={async (newTitle) => {
           if (renameTarget) {
             renameConversation(renameTarget.id, newTitle);
+            if (authUser && !renameTarget.id.startsWith('conv-')) {
+              await renameCloudConversation(renameTarget.id, newTitle).catch(() => {});
+            }
             setRenameTarget(null);
           }
         }}
@@ -333,9 +349,12 @@ export default function App() {
       <DeleteConfirmation
         isOpen={Boolean(deleteTarget)}
         conversationTitle={deleteTarget?.title}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteTarget) {
             deleteConversation(deleteTarget.id);
+            if (authUser && !deleteTarget.id.startsWith('conv-')) {
+              await deleteCloudConversation(deleteTarget.id).catch(() => {});
+            }
             setDeleteTarget(null);
           }
         }}
@@ -350,6 +369,10 @@ export default function App() {
         onLogin={async (creds) => {
           const u = await loginUser(creds);
           setAuthUser(u);
+          try {
+            const cloudConvs = await fetchCloudConversations();
+            if (cloudConvs.length > 0) replaceConversations(cloudConvs);
+          } catch {}
           return u;
         }}
         onRegister={async (creds) => {
@@ -361,7 +384,13 @@ export default function App() {
           await logoutUser();
           setAuthUser(null);
         }}
-        onSyncLocalToCloud={syncLocalConversationsToCloud}
+        onSyncLocalToCloud={async () => {
+          const res = await syncLocalConversationsToCloud();
+          if (Array.isArray(res.conversations) && res.conversations.length > 0) {
+            replaceConversations(res.conversations);
+          }
+          return res;
+        }}
       />
     </div>
   );

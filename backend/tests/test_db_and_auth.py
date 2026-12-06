@@ -6,6 +6,8 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from datetime import UTC
+
 from app import create_app
 
 
@@ -192,3 +194,42 @@ def test_authenticated_chat_persists_turns_and_usage(mock_groq_cls, isolated_app
     assert len(convs) == 1
     assert len(convs[0]["messages"]) == 2
     assert convs[0]["messages"][1]["content"] == "Stored safely."
+
+
+def test_session_expiry_and_login_rate_limiting(isolated_app):
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import select
+
+    from db.models import UserSession
+    from db.session import session_scope
+
+    client = isolated_app.test_client()
+    _, _ = _register_and_login(client, "expiry@example.com")
+
+    # Expire session directly in DB
+    with session_scope(isolated_app.extensions["db_session_factory"]) as db:
+        sess = db.scalar(select(UserSession))
+        assert sess is not None
+        sess.expires_at = datetime.now(UTC) - timedelta(minutes=5)
+
+    assert client.get("/api/auth/me").get_json()["authenticated"] is False
+    assert client.get("/api/conversations").status_code == 401
+
+    # Verify strict brute-force rate limit on /api/auth/login
+    auth_limiter = isolated_app.extensions["auth_rate_limiter"]
+    auth_limiter.clear()
+    prev_max = auth_limiter.max_requests
+    isolated_app.config["ENFORCE_RATE_LIMIT_IN_TESTS"] = True
+    try:
+        auth_limiter.max_requests = 3
+        for _ in range(3):
+            r = client.post("/api/auth/login", json={"email": "expiry@example.com", "password": "wrong"})
+            assert r.status_code == 401
+        blocked = client.post("/api/auth/login", json={"email": "expiry@example.com", "password": "wrong"})
+        assert blocked.status_code == 429
+    finally:
+        auth_limiter.max_requests = prev_max
+        auth_limiter.clear()
+        isolated_app.config["ENFORCE_RATE_LIMIT_IN_TESTS"] = False
+

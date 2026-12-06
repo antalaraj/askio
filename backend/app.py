@@ -46,12 +46,18 @@ def create_app(test_config: dict | None = None) -> Flask:
         window_seconds=settings.rate_limit_window_s,
         max_requests=settings.rate_limit_max_requests,
     )
+    auth_limiter = SlidingWindowRateLimiter(
+        window_seconds=settings.rate_limit_window_s,
+        max_requests=10,
+    )
     flask_app.extensions["rate_limiter"] = limiter
+    flask_app.extensions["auth_rate_limiter"] = auth_limiter
 
     db_url = flask_app.config.get("DATABASE_URL") or settings.database_url
     engine = build_engine(db_url)
     session_factory = create_session_factory(engine)
-    init_db_schema(engine)
+    if db_url.startswith("sqlite") or flask_app.config.get("TESTING"):
+        init_db_schema(engine)
     flask_app.extensions["db_engine"] = engine
     flask_app.extensions["db_session_factory"] = session_factory
 

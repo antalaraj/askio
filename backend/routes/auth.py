@@ -1,6 +1,6 @@
 from flask import Blueprint, current_app, g, jsonify, request
 
-from core.errors import AskioError, AuthenticationRequiredError, ValidationError
+from core.errors import AskioError, AuthenticationRequiredError, RateLimitExceededError, ValidationError
 from db.repositories import (
     create_user,
     create_user_session,
@@ -8,7 +8,7 @@ from db.repositories import (
     revoke_session,
 )
 from db.session import session_scope
-from routes.chat import enforce_rate_limit, get_client_ip
+from routes.chat import get_client_ip
 from security.auth import (
     SESSION_COOKIE_NAME,
     attach_session_cookie,
@@ -25,6 +25,14 @@ from security.auth import (
 auth_bp = Blueprint("auth", __name__)
 
 
+def _enforce_auth_rate_limit(client_ip: str) -> None:
+    if current_app.testing and not current_app.config.get("ENFORCE_RATE_LIMIT_IN_TESTS", False):
+        return
+    limiter = current_app.extensions.get("auth_rate_limiter")
+    if limiter and limiter.is_limited(client_ip):
+        raise RateLimitExceededError("Too many authentication attempts. Please wait a minute and try again.")
+
+
 def _serialize_user(user) -> dict:
     return {
         "id": user.id,
@@ -38,7 +46,7 @@ def _serialize_user(user) -> dict:
 def register():
     request_id = getattr(g, "request_id", None)
     try:
-        enforce_rate_limit(get_client_ip())
+        _enforce_auth_rate_limit(get_client_ip())
         if not request.is_json:
             raise ValidationError("Request body must be valid JSON.")
         data = request.get_json(silent=True) or {}
@@ -70,7 +78,7 @@ def register():
 def login():
     request_id = getattr(g, "request_id", None)
     try:
-        enforce_rate_limit(get_client_ip())
+        _enforce_auth_rate_limit(get_client_ip())
         if not request.is_json:
             raise ValidationError("Request body must be valid JSON.")
         data = request.get_json(silent=True) or {}
