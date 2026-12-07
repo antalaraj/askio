@@ -1266,3 +1266,61 @@ def test_fallback_timeout_429_invalid_json_outage_and_cooldown(tmp_path):
             assert outage_calls["n"] == 3
     finally:
         mgr.close()
+
+
+def test_ipinfo_token_bearer_header_and_httpx_log_suppression(tmp_path, caplog):
+    """
+    Verify optional IPINFO_TOKEN is sent via Authorization Bearer header (never in URL/logs)
+    and httpx/httpcore INFO loggers are suppressed so visitor IPs never leak in URL logs.
+    """
+    import logging
+
+    assert logging.getLogger("httpx").level >= logging.WARNING
+    assert logging.getLogger("httpcore").level >= logging.WARNING
+
+    db_file = _write_test_mmdb(
+        tmp_path / "GeoLite2-City.mmdb",
+        [
+            (
+                "183.182.0.0/16",
+                {
+                    "country": {"iso_code": "IN", "names": {"en": "India"}},
+                    "location": {"latitude": 21.9974, "longitude": 79.0011, "accuracy_radius": 1000},
+                },
+            ),
+        ],
+    )
+    mgr = GeoIPDatabaseManager(db_file, cache_ttl_s=900.0)
+    captured = {}
+
+    def _fake_ipinfo(url, headers=None, **_kwargs):
+        captured["url"] = url
+        captured["headers"] = dict(headers or {})
+        return MagicMock(
+            status_code=200,
+            json=lambda: {
+                "city": "Daskroi",
+                "region": "Gujarat",
+                "country": "IN",
+                "loc": "22.9900,72.5800",
+                "timezone": "Asia/Kolkata",
+            },
+        )
+
+    secret_token = "ipinfo_test_secret_token_xyz"
+    try:
+        with (
+            patch.dict(os.environ, {"IPINFO_TOKEN": secret_token}),
+            patch("services.location_service.httpx.get", side_effect=_fake_ipinfo),
+            caplog.at_level("INFO"),
+        ):
+            rec, diag = mgr.lookup_ip_with_diagnostics("183.182.88.146", allow_external_fallback=True)
+            assert rec["city"] == "Daskroi"
+            assert rec["state_or_region"] == "Gujarat"
+            assert diag["fallback_provider"] == "ipinfo.io"
+            assert captured["headers"].get("Authorization") == f"Bearer {secret_token}"
+            assert secret_token not in captured["url"]
+            assert secret_token not in caplog.text
+            assert "183.182.88.146" not in caplog.text
+    finally:
+        mgr.close()

@@ -36,3 +36,6 @@ def configure_logging(level: int = logging.INFO) -> None:
     else:
         for existing_handler in root.handlers:
             existing_handler.setFormatter(RedactingStructuredFormatter())
+    # Prevent httpx/httpcore from logging full fallback URLs containing visitor IPs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

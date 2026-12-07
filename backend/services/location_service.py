@@ -26,6 +26,8 @@ from flask import Request
 from core.config import default_geolite2_db_path, load_settings
 
 logger = logging.getLogger("Askio.location")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 _READER_MODE = geoip2.database.MODE_MEMORY if os.name == "nt" else geoip2.database.MODE_AUTO
 
 MAX_IP_CACHE_ENTRIES = 1024
@@ -578,9 +580,13 @@ class GeoIPDatabaseManager:
             ("ipwho.is", f"https://ipwho.is/{normalized_ip}"),
             ("ipapi.co", f"https://ipapi.co/{normalized_ip}/json/"),
         )
+        ipinfo_token = os.getenv("IPINFO_TOKEN", "").strip()
         for name, url in providers:
             try:
-                resp = httpx.get(url, headers={"User-Agent": "Askio/1.0"}, timeout=3.0)
+                req_headers = {"User-Agent": "Askio/1.0"}
+                if name == "ipinfo.io" and ipinfo_token:
+                    req_headers["Authorization"] = f"Bearer {ipinfo_token}"
+                resp = httpx.get(url, headers=req_headers, timeout=3.0)
                 if resp.status_code != 200:
                     logger.info("GeoIP fallback HTTP %d: provider=%s", resp.status_code, name)
                     continue

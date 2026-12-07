@@ -98,6 +98,7 @@ class AppSettings:
     geolite2_update_interval_days: int
     geolite2_failure_cooldown_s: int
     geolite2_fallback_enabled: bool
+    ipinfo_token: str
     maxmind_account_id: str
     maxmind_license_key: str
 
@@ -188,6 +189,7 @@ def load_settings() -> AppSettings:
         geolite2_failure_cooldown_s=failure_cooldown_s,
         geolite2_fallback_enabled=os.getenv("GEOLITE2_FALLBACK_ENABLED", "true").strip().lower()
         not in ("false", "0", "no"),
+        ipinfo_token=os.getenv("IPINFO_TOKEN", "").strip(),
         maxmind_account_id=os.getenv("MAXMIND_ACCOUNT_ID", "").strip(),
         maxmind_license_key=os.getenv("MAXMIND_LICENSE_KEY", "").strip(),
     )
