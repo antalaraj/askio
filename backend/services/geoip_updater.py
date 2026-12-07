@@ -36,10 +36,10 @@ else:
 logger = logging.getLogger("Askio.geoip_updater")
 
 GEOLITE2_CITY_DOWNLOAD_URL = (
-    "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-City&suffix=tar.gz"
+    "https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz"
 )
 GEOLITE2_CITY_SHA256_URL = (
-    "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-City&suffix=tar.gz.sha256"
+    "https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz.sha256"
 )
 MAX_DOWNLOAD_BYTES = 160 * 1024 * 1024  # 160 MB safety cap
 
@@ -463,6 +463,9 @@ def trigger_background_geolite2_ensure(manager: GeoIPDatabaseManager | None = No
 
 
 def main(argv: list[str] | None = None) -> int:
+    from dotenv import load_dotenv
+
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Askio GeoLite2-City free database updater")
     parser.add_argument(
         "--ensure",
