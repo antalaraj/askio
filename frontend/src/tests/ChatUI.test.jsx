@@ -99,6 +99,39 @@ describe('Askio UI components', () => {
         onToggleSidebar={vi.fn()}
         isSidebarOpen={false}
         onNewChat={vi.fn()}
+        backendHealth={{ status: 'healthy' }}
+        activeTitle="Weather Check"
+        locationInfo={{
+          location: {
+            country: 'India',
+            country_code: 'IN',
+            state_or_region: null,
+            district: null,
+            city: null,
+            latitude: 21.9974,
+            longitude: 79.0011,
+            timezone: 'Asia/Kolkata',
+            accuracy_radius_km: 1000,
+            source: 'ip_geolocation',
+            confidence: 'low',
+            detected_at: '2026-12-07T07:30:00Z'
+          }
+        }}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        hasMessages={false}
+      />
+    );
+    expect(screen.getByText('Approximate country')).toBeInTheDocument();
+    expect(screen.getByText('Detected country: India')).toBeInTheDocument();
+    expect(screen.getByText(/Only country-level IP data is available/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Detected city:/)).not.toBeInTheDocument();
+
+    rerender(
+      <ChatHeader
+        onToggleSidebar={vi.fn()}
+        isSidebarOpen={false}
+        onNewChat={vi.fn()}
         backendHealth={{ status: 'healthy', location: { source: 'unavailable', city: null } }}
         activeTitle="Weather Check"
         locationInfo={{ location: { source: 'unavailable', city: null } }}

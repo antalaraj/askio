@@ -44,6 +44,11 @@ export default function ChatHeader({
       loc.source === LOCATION_SOURCE.IP_GEOLOCATION &&
       (loc.city || loc.state_or_region || loc.country)
   );
+  const isCityLevel = Boolean(hasApproxLocation && loc?.city);
+  const isRegionLevel = Boolean(hasApproxLocation && !loc?.city && loc?.state_or_region);
+  const isCountryOnly = Boolean(
+    hasApproxLocation && !loc?.city && !loc?.state_or_region && loc?.country
+  );
   const pillText = loc?.city || loc?.state_or_region || loc?.country || 'Location unavailable';
   const [isInfoOpen, setIsInfoOpen] = useState(false);
   const popoverRef = useRef(null);
@@ -66,14 +71,32 @@ export default function ChatHeader({
     };
   }, [isInfoOpen]);
 
-  const hierarchyParts = [
-    loc?.district && loc.district.toLowerCase() !== (loc?.city || '').toLowerCase()
-      ? `District: ${loc.district}`
-      : null,
-    loc?.state_or_region || loc?.country
-      ? [loc.state_or_region, loc.country].filter(Boolean).join(', ')
-      : null
-  ].filter(Boolean);
+  const hierarchyParts = isCountryOnly
+    ? []
+    : [
+        loc?.district && loc.district.toLowerCase() !== (loc?.city || '').toLowerCase()
+          ? `District: ${loc.district}`
+          : null,
+        loc?.state_or_region || loc?.country
+          ? [loc.state_or_region, loc.country].filter(Boolean).join(', ')
+          : null
+      ].filter(Boolean);
+
+  const levelBadgeText = !hasApproxLocation
+    ? 'Location unavailable'
+    : isCountryOnly
+      ? 'Approximate country'
+      : isRegionLevel
+        ? 'Approximate region'
+        : 'Approximate location';
+
+  const headingText = isCityLevel
+    ? `Detected city: ${loc.city}`
+    : isRegionLevel
+      ? `Detected region: ${loc.state_or_region}`
+      : isCountryOnly
+        ? `Detected country: ${loc.country}`
+        : pillText;
 
   const radiusStr =
     typeof loc?.accuracy_radius_km === 'number' && Number.isFinite(loc.accuracy_radius_km)
@@ -173,14 +196,14 @@ export default function ChatHeader({
                 <div className="min-w-0">
                   <div className="flex items-center flex-wrap gap-1.5">
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
-                      {hasApproxLocation ? 'Approximate location' : 'Location unavailable'}
+                      {levelBadgeText}
                     </span>
                   </div>
 
                   {hasApproxLocation ? (
                     <>
                       <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 mt-1.5 break-words">
-                        {loc?.city ? `Detected city: ${loc.city}` : pillText}
+                        {headingText}
                       </p>
                       {hierarchyParts.length > 0 && (
                         <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 break-words">
@@ -211,7 +234,9 @@ export default function ChatHeader({
               </div>
 
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-2.5 leading-relaxed">
-                Askio estimates your approximate city automatically from your network connection without permission popups. Mention any city directly in your message to override it.
+                {isCountryOnly
+                  ? 'Only country-level IP data is available for this connection (city could not be determined). Mention any city directly in your message to override it.'
+                  : 'Askio estimates your approximate city automatically from your network connection without permission popups. Mention any city directly in your message to override it.'}
               </p>
               <p className="text-[10px] text-zinc-400 dark:text-zinc-500 mt-2 border-t border-zinc-100 dark:border-zinc-800 pt-2">
                 Includes GeoLite2 data created by MaxMind (maxmind.com).
