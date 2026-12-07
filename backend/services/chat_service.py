@@ -14,6 +14,7 @@ from ai.groq.errors import (
     is_quota_exhausted_message,
     normalize_groq_exception,
 )
+from ai.groq.model_capabilities import VERIFIED_CHAT_MODELS
 from ai.groq.model_registry import resolve_groq_model
 from ai.groq.request_builder import build_chat_completion_kwargs
 from ai.groq.response_parser import deduplicate_sources, extract_message_text, extract_usage
@@ -32,6 +33,16 @@ from services.rag_service import ChunkRecord, chunk_pages, retrieve_relevant_chu
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
+
+
+def _is_tool_use_failed(exc: Exception) -> bool:
+    """Detect Groq server-side `tool_use_failed` malformed function-call generation (HTTP 400)."""
+    if not isinstance(exc, APIError):
+        return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and body.get("code") == "tool_use_failed":
+        return True
+    return "tool_use_failed" in str(exc)
 
 
 class _GroqFailoverSession:
@@ -54,6 +65,25 @@ class _GroqFailoverSession:
         )
         self.capability = resolve_groq_model(self.client, requested_model)
         self.model = self.capability.model_id
+        self.tried_models: set[str] = {self.model}
+
+    def switch_to_fallback_tool_model(self) -> bool:
+        """Switch to another verified Groq free-tier tool model after repeated `tool_use_failed` errors."""
+        for candidate, cap in VERIFIED_CHAT_MODELS.items():
+            if candidate in self.tried_models or not cap.supports_tools:
+                continue
+            self.tried_models.add(candidate)
+            resolved = resolve_groq_model(self.client, candidate)
+            if resolved.model_id != self.model and resolved.supports_tools:
+                logger.warning(
+                    "Groq tool_use_failed persisted on '%s'; failing over to verified Groq model '%s'.",
+                    self.model,
+                    resolved.model_id,
+                )
+                self.capability = resolved
+                self.model = resolved.model_id
+                return True
+        return False
 
     def handle_failure(self, exc: Exception) -> bool:
         """Advance to the next authorized key on 429/quota/5xx; return False to re-raise immediately."""
@@ -201,13 +231,39 @@ def generate_chat_response(
             total_usage[key] += u.get(key, 0)
 
     def _call_groq(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
-        return failover.execute_completion(
-            messages=msgs,
-            active_tools=active_tools,
-            use_tools=use_tools,
-            tool_choice_override=tool_choice_override,
-            stream=False,
-        )
+        try:
+            return failover.execute_completion(
+                messages=msgs,
+                active_tools=active_tools,
+                use_tools=use_tools,
+                tool_choice_override=tool_choice_override,
+                stream=False,
+            )
+        except Exception as exc:
+            if use_tools and _is_tool_use_failed(exc):
+                if tool_choice_override != "auto":
+                    logger.warning("Groq tool_use_failed on '%s'; retrying sync call with tool_choice=auto.", failover.model)
+                    try:
+                        return failover.execute_completion(
+                            messages=msgs,
+                            active_tools=active_tools,
+                            use_tools=use_tools,
+                            tool_choice_override="auto",
+                            stream=False,
+                        )
+                    except Exception as retry_exc:
+                        if not _is_tool_use_failed(retry_exc):
+                            raise
+                        exc = retry_exc
+                if failover.switch_to_fallback_tool_model():
+                    return failover.execute_completion(
+                        messages=msgs,
+                        active_tools=active_tools,
+                        use_tools=use_tools,
+                        tool_choice_override="auto",
+                        stream=False,
+                    )
+            raise
 
     try:
         reply_text = ""
@@ -382,13 +438,19 @@ def stream_chat_events(
     if doc_citations:
         yield ("source", {"sources": [], "document_citations": doc_citations})
 
-    def _call_groq_stream_or_sync(msgs: list[dict[str, Any]], use_tools: bool = True, tool_choice_override: Any = "auto"):
+    def _call_groq_stream_or_sync(
+        msgs: list[dict[str, Any]],
+        use_tools: bool = True,
+        tool_choice_override: Any = "auto",
+        force_sync: bool = False,
+    ):
+        use_stream = False if force_sync else failover.capability.supports_streaming
         return failover.execute_completion(
             messages=msgs,
             active_tools=active_tools,
             use_tools=use_tools,
             tool_choice_override=tool_choice_override,
-            stream=failover.capability.supports_streaming,
+            stream=use_stream,
         )
 
     try:
@@ -401,12 +463,39 @@ def stream_chat_events(
                 raise TimeoutError("Stream deadline exceeded during tool orchestration.")
 
             tc_mode = initial_tool_choice if iteration == 0 else "auto"
+            force_sync_step = False
+            tool_retry_budget = 2
+
+            def _recover_tool_use_failed(exc: Exception) -> bool:
+                nonlocal force_sync_step, tc_mode, tool_retry_budget
+                if not _is_tool_use_failed(exc) or tool_retry_budget <= 0:
+                    return False
+                tool_retry_budget -= 1
+                if not force_sync_step or tc_mode != "auto":
+                    logger.warning(
+                        "Groq streaming tool_use_failed on '%s'; retrying tool step non-streaming with tool_choice=auto.",
+                        failover.model,
+                    )
+                    force_sync_step = True
+                    tc_mode = "auto"
+                    return True
+                if failover.switch_to_fallback_tool_model():
+                    force_sync_step = False
+                    return True
+                return False
+
             while True:
-                raw_resp = _call_groq_stream_or_sync(
-                    loop_messages,
-                    use_tools=capability.supports_tools,
-                    tool_choice_override=tc_mode,
-                )
+                try:
+                    raw_resp = _call_groq_stream_or_sync(
+                        loop_messages,
+                        use_tools=capability.supports_tools,
+                        tool_choice_override=tc_mode,
+                        force_sync=force_sync_step,
+                    )
+                except Exception as call_exc:
+                    if _recover_tool_use_failed(call_exc):
+                        continue
+                    raise
 
                 assembled_text_parts: list[str] = []
                 tool_call_accum: dict[int, dict[str, str]] = {}
@@ -478,7 +567,9 @@ def stream_chat_events(
                             assembled_text_parts.append(delta_text)
                             yield ("token", {"delta": delta_text})
                 except Exception as stream_exc:
-                    if not assembled_text_parts and not tool_call_accum and failover.handle_failure(stream_exc):
+                    if not assembled_text_parts and not tool_call_accum and (
+                        failover.handle_failure(stream_exc) or _recover_tool_use_failed(stream_exc)
+                    ):
                         retry_with_next_key = True
                     else:
                         raise
@@ -597,5 +688,6 @@ def stream_chat_events(
         yield ("error", {"error": str(exc), "code": "stream_timeout", "partial_discarded": True})
     except Exception as exc:
         err = normalize_groq_exception(exc)
+        logger.warning("Chat stream failed (%s): code=%s", type(exc).__name__, err.code)
         GLOBAL_USAGE_TRACKER.record_failure(err.code)
         yield ("error", {"error": err.message, "code": err.code, "partial_discarded": True})

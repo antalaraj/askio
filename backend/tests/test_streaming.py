@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from groq import APITimeoutError, InternalServerError, RateLimitError
+from groq import APIError, APITimeoutError, InternalServerError, RateLimitError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -284,4 +284,60 @@ def test_sse_stream_failover_preserves_tools_context_and_iterator_retry(mock_gro
 
     convs = client.get("/api/conversations").get_json()["conversations"]
     assert len(convs[0]["messages"]) == 2
+
+
+@patch("services.groq_service.Groq")
+def test_sse_stream_recovers_from_tool_use_failed_via_sync_and_fallback_model(mock_groq_cls, stream_app):
+    """
+    When a model (e.g. Qwen) raises `tool_use_failed` mid-stream before yielding tokens,
+    Askio recovers cleanly by retrying non-streaming/auto and failing over to a verified
+    Groq tool model without duplicating tokens or returning groq_api_error.
+    """
+    client = stream_app.test_client()
+    groq_client = MagicMock()
+    mock_groq_cls.return_value = groq_client
+
+    tool_err = APIError(
+        "Failed to call a function.",
+        request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        body={"code": "tool_use_failed", "status_code": 400},
+    )
+
+    def _bad_stream():
+        raise tool_err
+        yield  # pragma: no cover
+
+    tool_call_obj = MagicMock()
+    tool_call_obj.id = "call_calc_1"
+    tool_call_obj.function.name = "calculate"
+    tool_call_obj.function.arguments = '{"expression": "6 * 7"}'
+    sync_tool_msg = MagicMock(content="", tool_calls=[tool_call_obj])
+    sync_tool_resp = MagicMock(
+        choices=[MagicMock(message=sync_tool_msg)],
+        usage=MagicMock(prompt_tokens=15, completion_tokens=5, total_tokens=20),
+    )
+    usage_obj = MagicMock(prompt_tokens=20, completion_tokens=5, total_tokens=25)
+
+    groq_client.chat.completions.create.side_effect = [
+        _bad_stream(),  # 1. initial stream=True hits tool_use_failed
+        tool_err,  # 2. sync retry on same model hits tool_use_failed -> triggers model fallback
+        sync_tool_resp,  # 3. fallback model (openai/gpt-oss-120b) returns clean tool call
+        iter([_make_delta_chunk(content="42.", usage=usage_obj)]),  # 4. final streamed synthesis
+    ]
+
+    with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_primary_1234567890"}):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"messages": [{"role": "user", "content": "What is the weather or calculate 6 * 7?"}]},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.data)
+
+    names = [e[0] for e in events]
+    assert "error" not in names
+    assert "tool_start" in names
+    assert events[-1][0] == "message_complete"
+    assert events[-1][1]["content"] == "42."
+    assert events[-1][1]["tools_used"] == ["calculate"]
+    assert events[-1][1]["model"] == "openai/gpt-oss-120b"
 
