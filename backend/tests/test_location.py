@@ -743,7 +743,12 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
 
         rec, diag = missing_mgr.lookup_ip_with_diagnostics("49.36.10.25")
         assert rec["source"] == "unavailable"
-        assert diag == {"client_ip_class": "public", "lookup_outcome": "skipped_no_reader"}
+        assert diag == {
+            "client_ip_class": "public",
+            "lookup_outcome": "skipped_no_reader",
+            "fallback_provider": "none",
+            "fallback_status": "disabled",
+        }
     finally:
         missing_mgr.close()
 
@@ -760,7 +765,12 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
         # Initialize via public IP hit & not-found public IP
         rec_hit, diag_hit = lazy_mgr.lookup_ip_with_diagnostics("49.36.10.25")
         assert rec_hit["city"] == "Ahmedabad"
-        assert diag_hit == {"client_ip_class": "public", "lookup_outcome": "found"}
+        assert diag_hit == {
+            "client_ip_class": "public",
+            "lookup_outcome": "found",
+            "fallback_provider": "none",
+            "fallback_status": "disabled",
+        }
 
         st_ready = lazy_mgr.status()
         assert st_ready["db_present"] is True
@@ -771,7 +781,12 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
 
         rec_miss, diag_miss = lazy_mgr.lookup_ip_with_diagnostics("8.8.8.8")
         assert rec_miss["source"] == "unavailable"
-        assert diag_miss == {"client_ip_class": "public", "lookup_outcome": "not_found"}
+        assert diag_miss == {
+            "client_ip_class": "public",
+            "lookup_outcome": "not_found",
+            "fallback_provider": "none",
+            "fallback_status": "disabled",
+        }
 
         rec_priv, diag_priv = lazy_mgr.lookup_ip_with_diagnostics("10.0.0.5")
         assert rec_priv["source"] == "unavailable"
@@ -818,6 +833,9 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
                 "ip_extraction_source": "proxy_fix",
                 "client_ip_class": "public",
                 "lookup_outcome": "found",
+                "fallback_enabled": True,
+                "fallback_provider": "none",
+                "fallback_status": "disabled",
             }
             # Ensure no paths, raw IPs, or secrets appear anywhere in /api/health JSON
             serialized = str(body_pub)
@@ -1091,46 +1109,160 @@ def test_multitier_city_fallback_and_caching_for_country_only_geolite2(tmp_path,
     mgr = GeoIPDatabaseManager(db_file, cache_ttl_s=900.0)
     calls = []
 
-    def _fake_get(url, **_kwargs):
+    def _fake_fail(_url, **_kwargs):
+        calls.append("fail")
+        return MagicMock(status_code=429, json=lambda: {})
+
+    def _fake_ipinfo(url, **_kwargs):
         calls.append(url)
-        if "ipwho.is" in url:
+        if "ipinfo.io" in url:
             return MagicMock(
                 status_code=200,
                 json=lambda: {
-                    "success": True,
                     "city": "Bengaluru",
                     "region": "Karnataka",
-                    "country": "India",
-                    "country_code": "IN",
-                    "latitude": 12.9716,
-                    "longitude": 77.5946,
-                    "timezone": {"id": "Asia/Kolkata"},
+                    "country": "IN",
+                    "loc": "12.9716,77.5946",
+                    "timezone": "Asia/Kolkata",
                 },
             )
         return MagicMock(status_code=500, json=lambda: {})
 
     try:
-        with patch("services.location_service.httpx.get", side_effect=_fake_get), caplog.at_level("INFO"):
+        with caplog.at_level("INFO"):
             # 1. Verified city in GeoLite2 (Jio 49.36.10.25) -> zero external fallback calls
-            rec_jio, _ = mgr.lookup_ip_with_diagnostics("49.36.10.25", allow_external_fallback=True)
-            assert rec_jio["city"] == "Ahmedabad"
-            assert len(calls) == 0
+            with patch("services.location_service.httpx.get", side_effect=_fake_ipinfo):
+                rec_jio, diag_jio = mgr.lookup_ip_with_diagnostics("49.36.10.25", allow_external_fallback=True)
+                assert rec_jio["city"] == "Ahmedabad"
+                assert diag_jio["fallback_status"] == "not_needed"
+                assert len(calls) == 0
 
-            # 2. Country-only CGNAT/ISP block (106.51.10.5) -> upgrades via free fallback & caches
-            rec_act, diag_act = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
-            assert rec_act["city"] == "Bengaluru"
-            assert rec_act["state_or_region"] == "Karnataka"
-            assert rec_act["country"] == "India"
-            assert rec_act["source"] == "ip_geolocation"
-            assert diag_act["lookup_outcome"] == "found"
-            assert len(calls) == 1
+            # 2. Transient 429 on fallback must NOT cache country-only result for 900s!
+            with patch("services.location_service.httpx.get", side_effect=_fake_fail):
+                rec_err, diag_err = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+                assert rec_err["country"] == "India"
+                assert rec_err["city"] is None
+                assert diag_err["fallback_status"] == "no_city_or_error"
 
-            # 3. Cached repeat lookup -> zero additional external HTTP calls
-            rec_cached, _ = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
-            assert rec_cached["city"] == "Bengaluru"
-            assert len(calls) == 1
+            # Reset cooldown as if 60s elapsed -> retry succeeds via ipinfo.io and caches
+            mgr._fallback_cooldown_until = 0.0
+            calls.clear()
+            with patch("services.location_service.httpx.get", side_effect=_fake_ipinfo):
+                rec_act, diag_act = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+                assert rec_act["city"] == "Bengaluru"
+                assert rec_act["state_or_region"] == "Karnataka"
+                assert rec_act["country"] == "India"
+                assert rec_act["source"] == "ip_geolocation"
+                assert diag_act["lookup_outcome"] == "found"
+                assert diag_act["fallback_provider"] == "ipinfo.io"
+                assert diag_act["fallback_status"] == "succeeded"
+                assert len(calls) == 1
+
+                # 3. Cached repeat lookup -> zero additional external HTTP calls
+                rec_cached, diag_cached = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+                assert rec_cached["city"] == "Bengaluru"
+                assert diag_cached["fallback_status"] == "cached"
+                assert len(calls) == 1
 
         assert "106.51.10.5" not in caplog.text
         assert "49.36.10.25" not in caplog.text
+    finally:
+        mgr.close()
+
+
+def test_fallback_timeout_429_invalid_json_outage_and_cooldown(tmp_path):
+    """
+    Verify all three fallback providers under timeout, HTTP 429, invalid JSON, and total outage:
+    - ReadTimeout on ipinfo.io falls through to ipwho.is
+    - HTTP 429 on ipinfo.io + invalid JSON on ipwho.is falls through to ipapi.co
+    - Total ConnectError outage sets 60s cooldown and never caches stale country-only result
+    """
+    db_file = _write_test_mmdb(
+        tmp_path / "GeoLite2-City.mmdb",
+        [
+            (
+                "106.51.0.0/16",
+                {
+                    "country": {"iso_code": "IN", "names": {"en": "India"}},
+                    "location": {"latitude": 21.9974, "longitude": 79.0011, "accuracy_radius": 1000},
+                },
+            ),
+        ],
+    )
+    mgr = GeoIPDatabaseManager(db_file, cache_ttl_s=900.0)
+    try:
+        # 1. Timeout on ipinfo.io -> falls through to ipwho.is
+        def _timeout_then_ipwho(url, **_kwargs):
+            if "ipinfo.io" in url:
+                raise httpx.ReadTimeout("timeout")
+            if "ipwho.is" in url:
+                return MagicMock(
+                    status_code=200,
+                    json=lambda: {
+                        "success": True,
+                        "city": "Chennai",
+                        "region": "Tamil Nadu",
+                        "country": "India",
+                        "country_code": "IN",
+                        "latitude": 13.0827,
+                        "longitude": 80.2707,
+                    },
+                )
+            return MagicMock(status_code=500, json=lambda: {})
+
+        with patch("services.location_service.httpx.get", side_effect=_timeout_then_ipwho):
+            rec1, diag1 = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+            assert rec1["city"] == "Chennai"
+            assert diag1["fallback_provider"] == "ipwho.is"
+            assert diag1["fallback_status"] == "succeeded"
+
+        # Clear cache and test HTTP 429 + invalid JSON -> falls through to ipapi.co
+        mgr.invalidate_cache()
+
+        def _429_and_bad_json_then_ipapi(url, **_kwargs):
+            if "ipinfo.io" in url:
+                return MagicMock(status_code=429, json=lambda: {})
+            if "ipwho.is" in url:
+                bad = MagicMock(status_code=200)
+                bad.json.side_effect = ValueError("invalid json")
+                return bad
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "city": "Hyderabad",
+                    "region": "Telangana",
+                    "country_name": "India",
+                    "country_code": "IN",
+                    "latitude": 17.385,
+                    "longitude": 78.4867,
+                },
+            )
+
+        with patch("services.location_service.httpx.get", side_effect=_429_and_bad_json_then_ipapi):
+            rec2, diag2 = mgr.lookup_ip_with_diagnostics("106.51.20.5", allow_external_fallback=True)
+            assert rec2["city"] == "Hyderabad"
+            assert diag2["fallback_provider"] == "ipapi.co"
+            assert diag2["fallback_status"] == "succeeded"
+
+        # 3. Total outage -> cooldown active & stale country-only result NOT cached for 900s
+        mgr.invalidate_cache()
+        outage_calls = {"n": 0}
+
+        def _total_outage(_url, **_kwargs):
+            outage_calls["n"] += 1
+            raise httpx.ConnectError("network down")
+
+        with patch("services.location_service.httpx.get", side_effect=_total_outage):
+            rec_out, diag_out = mgr.lookup_ip_with_diagnostics("106.51.30.5", allow_external_fallback=True)
+            assert rec_out["country"] == "India"
+            assert rec_out["city"] is None
+            assert diag_out["fallback_status"] == "no_city_or_error"
+            assert outage_calls["n"] == 3
+
+            # Immediate next call hits 60s cooldown (0 external HTTP calls)
+            rec_cool, diag_cool = mgr.lookup_ip_with_diagnostics("106.51.30.5", allow_external_fallback=True)
+            assert rec_cool["city"] is None
+            assert diag_cool["fallback_status"] == "cooldown"
+            assert outage_calls["n"] == 3
     finally:
         mgr.close()

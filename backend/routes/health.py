@@ -90,6 +90,9 @@ def health_check():
                 "ip_extraction_source": location_diag.get("ip_extraction_source", "proxy_fix"),
                 "client_ip_class": location_diag["client_ip_class"],
                 "lookup_outcome": location_diag["lookup_outcome"],
+                "fallback_enabled": bool(settings.geolite2_fallback_enabled),
+                "fallback_provider": location_diag.get("fallback_provider", "none"),
+                "fallback_status": location_diag.get("fallback_status", "disabled"),
             },
         }
     ), 200
