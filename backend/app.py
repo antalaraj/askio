@@ -122,11 +122,16 @@ def create_app(test_config: dict | None = None) -> Flask:
         g.request_started_at = time.perf_counter()
         load_current_auth_context()
         if request.path.startswith("/api/"):
+            fallback_allowed = settings.geolite2_fallback_enabled and (
+                not flask_app.config.get("TESTING")
+                or bool(flask_app.config.get("ENABLE_IP_FALLBACK_IN_TESTS"))
+            )
             loc_record, loc_diag = resolve_request_location_with_diagnostics(
                 request,
                 manager=flask_app.extensions.get("geoip_manager"),
                 trust_cf_connecting_ip=bool(flask_app.config.get("TRUST_CF_CONNECTING_IP", False)),
                 trusted_proxy_hops=int(flask_app.config.get("EFFECTIVE_TRUSTED_PROXY_COUNT", 0)),
+                allow_external_fallback=fallback_allowed,
             )
             g.location_context = loc_record
             g.location_diagnostics = loc_diag
