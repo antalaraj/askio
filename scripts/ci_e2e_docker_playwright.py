@@ -275,7 +275,7 @@ def run_browser_qa():
         mobile_page.goto("http://localhost:3000", wait_until="networkidle")
         assert mobile_page.evaluate("window.__geoPromptCalled") is False
         mobile_page.get_by_label("Approximate location info").click()
-        mobile_page.wait_for_selector("text=Approximate location", timeout=8000)
+        mobile_page.wait_for_selector("text=Approximate city", timeout=8000)
         mobile_page.wait_for_selector("text=Detected city: Ahmedabad", timeout=8000)
         overflow_mobile = mobile_page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert overflow_mobile <= 0, f"Mobile horizontal overflow: {overflow_mobile}px"
