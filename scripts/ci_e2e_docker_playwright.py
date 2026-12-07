@@ -173,131 +173,114 @@ def run_browser_qa():
         page.wait_for_selector("text=25% of 80,000 is 20,000 verified by Askio.", timeout=10000)
         page.screenshot(path="e2e-artifacts/desktop.png")
 
-        # Verify Location Settings popover: permission denial -> manual selection -> reload -> reset
-        page.route(
-            "**/api/location/search*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps({
-                    "results": [{
-                        "name": "Ahmedabad",
-                        "city": "Ahmedabad",
-                        "district": "Ahmedabad",
-                        "state": "Gujarat",
-                        "country": "India",
-                        "label": "Ahmedabad, Gujarat, India",
-                        "latitude": 23.0258,
-                        "longitude": 72.5873,
-                    }]
-                }),
-            ),
-        )
-        page.route(
-            "**/api/location/resolve*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=(
-                    json.dumps({
-                        "latitude": 23.0225,
-                        "longitude": 72.5714,
-                        "accuracy_m": 40,
-                        "locality": "Navrangpura",
-                        "city": "Ahmedabad",
-                        "district": "Ahmedabad",
-                        "state": "Gujarat",
-                        "country": "India",
-                        "source": "gps",
-                        "status": "AUTO_DETECTED",
-                        "accuracy_quality": "good",
-                        "geocoding_confidence": "high",
-                        "confidence": "high",
-                    })
-                    if "lat=" in route.request.url
-                    else json.dumps({"city": "", "source": "unavailable", "status": "LOCATION_UNAVAILABLE"})
-                ),
-            ),
-        )
-        # Permission denial / unavailable test
-        page.get_by_label("Manage location").click()
-        page.get_by_role("button", name="Auto-detect my location").click()
-        page.wait_for_selector("text=Location detection failed or was denied", timeout=8000)
-
-        # Manual city search & explicit confirmation
-        page.get_by_label("Search city").fill("Ahmedabad")
-        page.get_by_role("button", name="Search", exact=True).click()
-        page.get_by_text("Ahmedabad, Gujarat, India").click()
-        page.get_by_role("button", name="Confirm Ahmedabad").click()
-        page.wait_for_selector("button[aria-label='Manage location']:has-text('Ahmedabad')")
-
-        # Confirm manual selection persists across reload
-        page.reload(wait_until="networkidle")
-        page.get_by_label("Manage location").click()
-        page.wait_for_selector("text=Manually selected")
+        # Verify automatic IP location badge on desktop without GPS permission prompts
+        page.get_by_label("Approximate location info").click()
+        page.wait_for_selector("text=Automatic IP location is unavailable", timeout=8000)
         page.screenshot(path="e2e-artifacts/location-desktop.png")
-        page.get_by_label("Close location settings").click()
+        page.get_by_label("Close location details").click()
 
         # Verify quota exhaustion error renders cleanly without saving partial turn
         console_count_before_quota = len(console_errors)
         page.get_by_placeholder("Message Askio...").fill("TRIGGER_QUOTA_ERROR")
         page.get_by_placeholder("Message Askio...").press("Enter")
         page.wait_for_selector("text=Groq free-tier daily quota", timeout=10000)
-        # Dismiss expected quota banner; do not treat expected 502/429 UI error test log if logged by app error handler
         page.get_by_title("Dismiss").click()
-        # Keep only unexpected errors prior to intentional quota failure test
         unexpected_console_errors = console_errors[:console_count_before_quota]
 
-        # 2. Tablet (768x1024)
-        page.set_viewport_size({"width": 768, "height": 1024})
-        page.wait_for_timeout(300)
-        page.get_by_label("Manage location").click()
-        page.wait_for_selector("text=Manually selected")
-        overflow_tablet = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
-        assert overflow_tablet <= 0, f"Tablet horizontal overflow: {overflow_tablet}px"
-        page.screenshot(path="e2e-artifacts/location-tablet.png")
-        page.get_by_label("Close location settings").click()
-        page.screenshot(path="e2e-artifacts/tablet.png")
-
-        # 3. Mobile (375x812) - grant synthetic geolocation, verify Reset + Refresh + zero overflow
-        context.grant_permissions(["geolocation"])
-        context.set_geolocation({"latitude": 23.0225, "longitude": 72.5714, "accuracy": 40})
-        mobile_page = context.new_page()
-        mobile_page.set_viewport_size({"width": 375, "height": 812})
-        mobile_page.route(
-            "**/api/location/resolve*",
+        # 2. Tablet (768x1024) with unauthenticated IP-resolved Ahmedabad context via /api/health
+        tablet_page = context.new_page()
+        tablet_page.set_viewport_size({"width": 768, "height": 1024})
+        tablet_page.add_init_script(
+            "window.__geoPromptCalled = false;"
+            "if (navigator.geolocation) {"
+            "  navigator.geolocation.getCurrentPosition = () => { window.__geoPromptCalled = true; };"
+            "  navigator.geolocation.watchPosition = () => { window.__geoPromptCalled = true; return 0; };"
+            "}"
+        )
+        tablet_page.route(
+            "**/api/health",
             lambda route: route.fulfill(
                 status=200,
                 content_type="application/json",
                 body=json.dumps({
-                    "latitude": 23.0225,
-                    "longitude": 72.5714,
-                    "accuracy_m": 40,
-                    "locality": "Navrangpura",
-                    "city": "Ahmedabad",
-                    "district": "Ahmedabad",
-                    "state": "Gujarat",
-                    "country": "India",
-                    "source": "gps",
-                    "status": "AUTO_DETECTED",
-                    "accuracy_quality": "good",
-                    "geocoding_confidence": "high",
-                    "confidence": "high",
+                    "status": "healthy",
+                    "groq_configured": True,
+                    "location": {
+                        "country": "India",
+                        "country_code": "IN",
+                        "state_or_region": "Gujarat",
+                        "district": None,
+                        "city": "Ahmedabad",
+                        "latitude": 23.0258,
+                        "longitude": 72.5873,
+                        "timezone": "Asia/Kolkata",
+                        "accuracy_radius_km": 20.0,
+                        "source": "ip_geolocation",
+                        "confidence": "medium",
+                        "detected_at": "2026-12-07T07:30:00Z",
+                    },
+                }),
+            ),
+        )
+        tablet_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        tablet_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        tablet_page.goto("http://localhost:3000", wait_until="networkidle")
+        tablet_page.wait_for_selector("button[aria-label='Approximate location info']:has-text('Ahmedabad')", timeout=8000)
+        assert tablet_page.evaluate("window.__geoPromptCalled") is False
+        tablet_page.get_by_label("Approximate location info").click()
+        tablet_page.wait_for_selector("text=Detected city: Ahmedabad")
+        overflow_tablet = tablet_page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+        assert overflow_tablet <= 0, f"Tablet horizontal overflow: {overflow_tablet}px"
+        tablet_page.screenshot(path="e2e-artifacts/location-tablet.png")
+        tablet_page.get_by_label("Close location details").click()
+        tablet_page.screenshot(path="e2e-artifacts/tablet.png")
+        tablet_page.close()
+
+        # 3. Mobile (375x812) - unauthenticated IP location, zero GPS prompts, zero overflow
+        mobile_page = context.new_page()
+        mobile_page.set_viewport_size({"width": 375, "height": 812})
+        mobile_page.add_init_script(
+            "window.__geoPromptCalled = false;"
+            "if (navigator.geolocation) {"
+            "  navigator.geolocation.getCurrentPosition = () => { window.__geoPromptCalled = true; };"
+            "}"
+        )
+        mobile_page.route(
+            "**/api/health",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "healthy",
+                    "groq_configured": True,
+                    "location": {
+                        "country": "India",
+                        "country_code": "IN",
+                        "state_or_region": "Gujarat",
+                        "district": None,
+                        "city": "Ahmedabad",
+                        "latitude": 23.0258,
+                        "longitude": 72.5873,
+                        "timezone": "Asia/Kolkata",
+                        "accuracy_radius_km": 20.0,
+                        "source": "ip_geolocation",
+                        "confidence": "medium",
+                        "detected_at": "2026-12-07T07:30:00Z",
+                    },
                 }),
             ),
         )
         mobile_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
         mobile_page.on("pageerror", lambda err: page_errors.append(str(err)))
         mobile_page.goto("http://localhost:3000", wait_until="networkidle")
-        mobile_page.wait_for_selector("text=Synced")
-        mobile_page.get_by_label("Manage location").click()
-        mobile_page.get_by_role("button", name="Reset").click()
-        mobile_page.wait_for_selector("text=Browser location", timeout=8000)
-        mobile_page.wait_for_selector("text=Estimated uncertainty radius", timeout=8000)
+        assert mobile_page.evaluate("window.__geoPromptCalled") is False
+        mobile_page.get_by_label("Approximate location info").click()
+        mobile_page.wait_for_selector("text=Approximate location", timeout=8000)
+        mobile_page.wait_for_selector("text=Detected city: Ahmedabad", timeout=8000)
         overflow_mobile = mobile_page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert overflow_mobile <= 0, f"Mobile horizontal overflow: {overflow_mobile}px"
         mobile_page.screenshot(path="e2e-artifacts/location-mobile.png")
-        mobile_page.get_by_label("Close location settings").click()
+        mobile_page.get_by_label("Close location details").click()
         mobile_page.get_by_title("Open sidebar").click()
         mobile_page.wait_for_selector("text=New chat")
         mobile_page.get_by_title("Close sidebar").click()

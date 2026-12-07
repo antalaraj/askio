@@ -26,6 +26,6 @@ flowchart LR
 - `backend/db/`: SQLAlchemy 2.0 ORM models, engine/session factory, repository functions, and Alembic migrations (`backend/alembic/`).
 - `backend/ai/prompts/`: Trusted backend-only `SYSTEM_PROMPT`, untrusted document/tool data wrappers, and token-aware conversation truncation.
 - `backend/ai/groq/`: Groq credential manager, live model capability registry, request builder, response parser, retry policy, usage tracker, and tool orchestrator.
-- `backend/services/`: Application services (`chat_service.py`, `rag_service.py`, `document_service.py`, `search_service.py`, `url_service.py`, `weather_service.py`, `calculator_service.py`, `code_executor_service.py`).
+- `backend/services/`: Application services (`chat_service.py`, `location_service.py`, `geoip_updater.py`, `rag_service.py`, `document_service.py`, `search_service.py`, `url_service.py`, `weather_service.py`, `calculator_service.py`, `code_executor_service.py`). See [location-intelligence.md](location-intelligence.md) for IP geolocation & proxy design.
 - `backend/routes/`: Thin Flask blueprints (`health_bp`, `auth_bp`, `conversations_bp`, `chat_bp`, `documents_bp`).
 - `frontend/src/`: React components, `useChat`/`useConversations`/`useTheme` hooks, `authService.js`/`chatService.js` SSE + CSRF clients, `storage.js` backup helpers, and Vitest specs.

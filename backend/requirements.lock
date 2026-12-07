@@ -1,15 +1,22 @@
-# Reproducible Python runtime constraints verified on 2026-12-06 (Zero-cost OSS packages only)
+# Reproducible Python runtime constraints verified on 2026-12-07 (Zero-cost OSS packages only)
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
 alembic==1.20.1
 annotated-types==0.8.0
 anyio==4.16.0
+attrs==26.1.0
 beautifulsoup4==4.15.0
 blinker==1.9.0
 certifi==2026.11.20
+charset-normalizer==3.5.3
 click==8.5.1
 ddgs==9.16.1
 distro==1.9.0
 Flask==3.1.3
 flask-cors==6.0.5
+frozenlist==1.8.0
+geoip2==5.4.0
 groq==1.7.0
 gunicorn==27.0.1
 h11==0.16.0
@@ -21,12 +28,16 @@ Jinja2==3.1.6
 lxml==6.1.3
 Mako==1.4.3
 MarkupSafe==3.0.4
+maxminddb==3.3.0
+multidict==7.2.1
 primp==2.0.1
+propcache==0.5.4
 psycopg==3.3.9
 pydantic==2.14.4
 pydantic_core==2.50.5
 pypdf==7.1.1
 python-dotenv==1.2.4
+requests==2.34.2
 sniffio==1.3.1
 soupsieve==4.1.3
 SQLAlchemy==2.1.10
@@ -34,4 +45,6 @@ tomli==2.5.0
 typing_extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
+urllib3==2.8.0
 Werkzeug==3.1.9
+yarl==1.25.1

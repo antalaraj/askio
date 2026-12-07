@@ -5,7 +5,10 @@ All `/api/*` responses include `X-Request-ID` and `Cache-Control: no-store`. Coo
 ## Health & Models
 
 ### `GET /api/health`
-Returns liveness, provider status (`"groq"`), configured model, and active tools (accurately reflecting `ENABLE_PYTHON_EXECUTION`). Never leaks keys.
+Returns liveness, provider status (`"groq"`), configured model, active tools, and the automatic IP-derived canonical `location` payload (`ip_geolocation` or `unavailable`, without exposing raw IP addresses).
+
+### `GET /api/location/current` & `GET /api/location/resolve`
+Returns the server-resolved canonical approximate location from the trusted incoming request IP (`country`, `country_code`, `state_or_region`, `district`, `city`, `latitude`, `longitude`, `timezone`, `accuracy_radius_km`, `source`, `confidence`, `detected_at`). User-supplied `?ip=` or coordinate override query parameters are ignored.
 
 ### `GET /api/models`
 Returns curated free-tier Groq chat models (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`) with context window and capability flags.
@@ -46,7 +49,7 @@ Returns curated free-tier Groq chat models (`qwen/qwen3.8-27b`, `openai/gpt-oss-
 ## Chat & SSE Streaming
 
 ### `POST /api/chat`
-Synchronous JSON chat endpoint accepting `{ messages, client_info?, document_context?, document_id?, conversation_id? }`.
+Synchronous JSON chat endpoint accepting `{ messages, client_info?, document_context?, document_id?, conversation_id? }`. Server-resolved GeoLite2 IP location context is attached automatically on every request (client IP/location overrides are ignored).
 
 ### `POST /api/chat/stream`
 Server-Sent Events (`text/event-stream`) streaming typed events:

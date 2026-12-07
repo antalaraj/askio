@@ -24,33 +24,30 @@ def build_user_context_block(client_info: dict[str, Any] | None) -> str:
     if client_info.get("timezone"):
         parts.append(f"User Timezone: {str(client_info.get('timezone'))[:80]}")
     loc = client_info.get("location")
-    if isinstance(loc, dict) and (loc.get("city") or loc.get("locality")):
+    if isinstance(loc, dict) and loc.get("source") != "unavailable":
         city = str(loc.get("city") or "").strip()[:100]
-        locality = str(loc.get("locality") or "").strip()[:100]
-        subdistrict = str(loc.get("subdistrict") or "").strip()[:100]
         district = str(loc.get("district") or "").strip()[:100]
-        state = str(loc.get("state") or "").strip()[:80]
+        region = str(loc.get("state_or_region") or "").strip()[:100]
         country = str(loc.get("country") or "").strip()[:80]
         source = str(loc.get("source") or "").strip()[:30]
         confidence = str(loc.get("confidence") or "").strip()[:20]
-        status = str(loc.get("status") or "").strip()[:30]
-        # Privacy: pass city/region metadata to LLM context, never raw latitude/longitude
+        radius_km = loc.get("accuracy_radius_km")
+        # Privacy: share ONLY coarse city/region metadata with LLM, never raw lat/lon or IP
         if city:
-            parts.append(f"User City: {city}")
-        if locality and locality.lower() != city.lower():
-            parts.append(f"User Locality: {locality}")
-        if subdistrict and subdistrict.lower() not in (city.lower(), locality.lower()):
-            parts.append(f"User Subdistrict: {subdistrict}")
+            parts.append(f"User Approximate City: {city}")
         if district and district.lower() != city.lower():
-            parts.append(f"User District: {district}")
-        if state or country:
-            region = ", ".join(p for p in (state, country) if p)
-            parts.append(f"User Region: {region}")
-        if source or status:
-            parts.append(
-                f"Location Source: {status or source}"
-                + (f" (confidence: {confidence})" if confidence else "")
-            )
+            parts.append(f"User Approximate District: {district}")
+        if region or country:
+            region_label = ", ".join(p for p in (region, country) if p)
+            parts.append(f"User Approximate Region: {region_label}")
+        if source:
+            meta = f"Location Source: {source}"
+            if confidence:
+                meta += f" (confidence: {confidence}"
+                if isinstance(radius_km, (int, float)):
+                    meta += f", radius ~{round(radius_km)} km"
+                meta += ")"
+            parts.append(meta)
     if not parts:
         return ""
     return "\n\n[USER CONTEXT]\n" + "\n".join(parts)

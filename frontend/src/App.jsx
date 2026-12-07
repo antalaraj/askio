@@ -3,13 +3,7 @@ import { ArrowDown, UploadCloud } from 'lucide-react';
 import { useConversations } from './hooks/useConversations';
 import { useChat } from './hooks/useChat';
 import { useTheme } from './hooks/useTheme';
-import {
-  getClientContext,
-  requestBrowserLocation,
-  initLocationIfGranted,
-  setManualLocation,
-  resetToAutoLocation
-} from './utils/location';
+import { getClientContext } from './utils/location';
 import {
   fetchAuthSession,
   fetchCloudConversations,
@@ -103,36 +97,10 @@ export default function App() {
   const dragCounterRef = useRef(0);
 
   useEffect(() => {
-    let active = true;
-    Promise.resolve(initLocationIfGranted()).then(() => {
-      if (active) setClientContext(getClientContext());
-    });
-    const timer = setTimeout(() => {
-      if (active) setClientContext(getClientContext());
-    }, 1500);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, []);
-
-  const handleRequestLocation = useCallback(async (opts = { forceFresh: true }) => {
-    const res = await requestBrowserLocation(opts);
-    setClientContext(getClientContext());
-    return res;
-  }, []);
-
-  const handleSetManualLocation = useCallback((loc) => {
-    const saved = setManualLocation(loc);
-    setClientContext(getClientContext());
-    return saved;
-  }, []);
-
-  const handleClearManualLocation = useCallback(async (opts = {}) => {
-    const res = await resetToAutoLocation(opts);
-    setClientContext(getClientContext());
-    return res;
-  }, []);
+    if (backendHealth?.location) {
+      setClientContext(getClientContext());
+    }
+  }, [backendHealth?.location]);
 
   const scrollToBottom = useCallback((behavior = 'smooth') => {
     messagesEndRef.current?.scrollIntoView({ behavior, block: 'end' });
@@ -269,9 +237,6 @@ export default function App() {
           backendHealth={backendHealth}
           activeTitle={activeConversation?.title}
           locationInfo={clientContext}
-          onRequestLocation={handleRequestLocation}
-          onSetManualLocation={handleSetManualLocation}
-          onClearManualLocation={handleClearManualLocation}
           theme={theme}
           onToggleTheme={toggleTheme}
           hasMessages={messages.length > 0}

@@ -11,7 +11,7 @@ COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir -c requirements.lock -r requirements.txt
 
 COPY . .
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /var/lib/askio/geoip && chown -R appuser:appuser /app /var/lib/askio/geoip
 
 USER appuser
 

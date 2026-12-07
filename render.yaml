@@ -25,6 +25,10 @@ services:
         sync: false
       - key: FRONTEND_URL
         value: "https://askio-ai.onrender.com,https://askio-frontend.onrender.com"
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: GEOLITE2_DB_PATH
+        value: /tmp/askio-geoip/GeoLite2-City.mmdb
 
   # Frontend Static Site (React + Vite)
   - type: web
