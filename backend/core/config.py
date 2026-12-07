@@ -93,6 +93,9 @@ class AppSettings:
     geolite2_max_age_days: int
     geolite2_cache_ttl_s: int
     geolite2_reject_expired: bool
+    geolite2_auto_update: bool
+    geolite2_update_interval_days: int
+    geolite2_failure_cooldown_s: int
     maxmind_account_id: str
     maxmind_license_key: str
 
@@ -143,6 +146,14 @@ def load_settings() -> AppSettings:
         cache_ttl_s = max(0, int(os.getenv("GEOLITE2_CACHE_TTL_S", "900")))
     except ValueError:
         cache_ttl_s = 900
+    try:
+        update_interval_days = max(1, int(os.getenv("GEOLITE2_UPDATE_INTERVAL_DAYS", "7")))
+    except ValueError:
+        update_interval_days = 7
+    try:
+        failure_cooldown_s = max(0, int(os.getenv("GEOLITE2_FAILURE_COOLDOWN_S", "3600")))
+    except ValueError:
+        failure_cooldown_s = 3600
 
     return AppSettings(
         flask_env=flask_env,
@@ -167,6 +178,10 @@ def load_settings() -> AppSettings:
         geolite2_cache_ttl_s=cache_ttl_s,
         geolite2_reject_expired=os.getenv("GEOLITE2_REJECT_EXPIRED", "false").strip().lower()
         in ("true", "1", "yes"),
+        geolite2_auto_update=os.getenv("GEOLITE2_AUTO_UPDATE", "true").strip().lower()
+        not in ("false", "0", "no"),
+        geolite2_update_interval_days=update_interval_days,
+        geolite2_failure_cooldown_s=failure_cooldown_s,
         maxmind_account_id=os.getenv("MAXMIND_ACCOUNT_ID", "").strip(),
         maxmind_license_key=os.getenv("MAXMIND_LICENSE_KEY", "").strip(),
     )

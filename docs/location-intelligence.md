@@ -50,10 +50,11 @@ Every response shares a unified schema:
   * For automatic local weather (`What is the weather?`), coordinates are used only when uncertainty is reasonable (`accuracy_radius_km <= 50`); otherwise Open-Meteo city-level lookup is preferred, and uncertain IP estimates are never described as GPS or street-level.
 * **Web Search & System Context:** Only coarse city/region context is shared with local search queries and the Groq system prompt — never coordinates or raw IP addresses.
 
-### 4. GeoLite2 Installation & Zero-Downtime Updates (`geoip_updater.py`)
-1. Download/update safely with `python -m services.geoip_updater` using free MaxMind credentials (`MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY`).
-2. Downloads archive + `.sha256` checksum over HTTPS Basic Auth, verifies digest, extracts only `GeoLite2-City.mmdb`, validates readability with `geoip2.database.Reader`, atomically replaces via `os.replace`, and triggers `GeoIPDatabaseManager.reload()` (clearing cache generation cleanly with zero dropped active requests).
-3. Failed updates leave the previous valid database intact. Missing databases cleanly report `source: "unavailable"`.
+### 4. GeoLite2 Installation, Ephemeral Startup & Zero-Downtime Updates (`geoip_updater.py`)
+1. Startup orchestration runs `python -m services.geoip_updater --ensure` (`render.yaml` & `backend/Dockerfile`), plus a non-blocking background guard in `create_app()` when `GEOLITE2_AUTO_UPDATE=true`.
+2. **No Repeated Downloads & Multi-Worker Safety:** Existing valid databases younger than `GEOLITE2_UPDATE_INTERVAL_DAYS` (`7` days) skip downloading immediately; a thread lock + cross-process advisory file lock (`fcntl`/`msvcrt`) prevents multiple Gunicorn workers from racing, and a failure cooldown (`GEOLITE2_FAILURE_COOLDOWN_S=3600`) prevents retry storms on temporary errors or invalid keys (resetting automatically if credentials change).
+3. Authenticates via HTTP Basic Auth (`MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY`), verifies `.tar.gz.sha256`, safely extracts only `GeoLite2-City.mmdb`, validates readability with `geoip2.database.Reader`, atomically replaces via `os.replace`, and triggers `GeoIPDatabaseManager.reload()` with zero dropped active requests.
+4. Missing credentials or failed updates never block application startup: previous valid databases are preserved untouched, and missing databases report `source: "unavailable"`.
 
 ### 5. Accuracy Limitations
 * **Not GPS precision:** IP geolocation estimates ISP/network routing blocks, typically within **5–100+ km**, and cannot identify street addresses or exact neighborhoods.

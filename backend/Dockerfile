@@ -17,4 +17,4 @@ USER appuser
 
 EXPOSE 5000
 
-CMD ["sh", "-c", "alembic upgrade head && gunicorn -c gunicorn.conf.py app:app"]
+CMD ["sh", "-c", "alembic upgrade head && python -m services.geoip_updater --ensure && gunicorn -c gunicorn.conf.py app:app"]

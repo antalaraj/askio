@@ -43,6 +43,9 @@ Askio uses a local **MaxMind GeoLite2 City** `.mmdb` database (zero paid API cal
 1. Create a free MaxMind GeoLite2 account (`https://www.maxmind.com/en/geolite2/signup`) and generate a free Account ID + License Key.
 2. Configure server-only secrets (`MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY`) and set `GEOLITE2_DB_PATH` (default `/tmp/askio-geoip/GeoLite2-City.mmdb` on Render).
 3. Set `TRUSTED_PROXY_COUNT=1` on Render (included in `render.yaml`; use `0` for direct local/Docker access).
-4. Run `python -m services.geoip_updater` during startup/cron: downloads via official MaxMind Basic Auth, verifies `.sha256`, validates `.mmdb`, atomically swaps via `os.replace`, and reloads the active reader without interrupting live requests. If an update fails or credentials are unset, the previous database is preserved or location reports `unavailable` cleanly.
+4. Both `render.yaml` and `backend/Dockerfile` run `python -m services.geoip_updater --ensure` before starting Gunicorn, and `app.py` also triggers a non-blocking background check when `MAXMIND_*` credentials are configured:
+   - On Render's ephemeral filesystem, if `/tmp/askio-geoip/GeoLite2-City.mmdb` is missing after redeploy or wake-from-sleep and credentials are present, `--ensure` downloads, verifies `.sha256`, validates `.mmdb`, and atomically swaps it before workers serve requests.
+   - If the database is already present and younger than `GEOLITE2_UPDATE_INTERVAL_DAYS` (`7` days), `--ensure` skips downloading (`0` repeated downloads).
+   - If MaxMind credentials are unset, or a download fails, a file lock + cooldown stamp (`GEOLITE2_FAILURE_COOLDOWN_S=3600`) prevents retry storms and Gunicorn always starts normally with graceful degradation (`unavailable` or preserved existing DB).
 
 Includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.

@@ -20,6 +20,7 @@ from routes.conversations import conversations_bp
 from routes.documents import documents_bp
 from routes.health import health_bp
 from security.auth import load_current_auth_context
+from services.geoip_updater import trigger_background_geolite2_ensure
 from services.location_service import resolve_request_location
 
 load_dotenv()
@@ -61,6 +62,9 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     if flask_app.config.get("GEOIP_MANAGER") is not None:
         flask_app.extensions["geoip_manager"] = flask_app.config["GEOIP_MANAGER"]
+
+    if not flask_app.config.get("TESTING") and not flask_app.config.get("DISABLE_GEOIP_AUTO_UPDATE"):
+        trigger_background_geolite2_ensure(manager=flask_app.extensions.get("geoip_manager"))
 
     limiter = SlidingWindowRateLimiter(
         window_seconds=settings.rate_limit_window_s,

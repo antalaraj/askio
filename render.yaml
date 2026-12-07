@@ -6,7 +6,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -c requirements.lock -r requirements.txt
-    startCommand: alembic upgrade head && gunicorn -c gunicorn.conf.py app:app
+    startCommand: alembic upgrade head && python -m services.geoip_updater --ensure && gunicorn -c gunicorn.conf.py app:app
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION

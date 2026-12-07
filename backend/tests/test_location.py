@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import tarfile
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +18,14 @@ from ai.groq.tool_orchestrator import execute_tool_safely
 from ai.prompts.system_prompt import build_user_context_block
 from app import create_app
 from core.config import parse_trusted_proxy_count
-from services.geoip_updater import update_geolite2_database
+from services.geoip_updater import (
+    ensure_geolite2_database,
+    trigger_background_geolite2_ensure,
+    update_geolite2_database,
+)
+from services.geoip_updater import (
+    main as geoip_updater_main,
+)
 from services.location_service import (
     GeoIPDatabaseManager,
     build_location_record,
@@ -478,3 +486,226 @@ def test_database_missing_expired_failed_update_and_concurrent_hotswap(tmp_path)
         assert live_mgr.lookup_ip("49.36.10.25")["city"] == "Gandhinagar"
     finally:
         live_mgr.close()
+
+
+def _make_tar_and_sha(entries: list[tuple[str, dict]]) -> tuple[bytes, str]:
+    raw_mmdb = build_synthetic_geolite2_city_mmdb(entries)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("GeoLite2-City_test/GeoLite2-City.mmdb")
+        info.size = len(raw_mmdb)
+        tf.addfile(info, io.BytesIO(raw_mmdb))
+    tar_bytes = tar_buf.getvalue()
+    return tar_bytes, hashlib.sha256(tar_bytes).hexdigest()
+
+
+def test_ephemeral_startup_initialization_fresh_skip_cooldown_and_multiworker_lock(tmp_path):
+    ephemeral_db = tmp_path / "ephemeral" / "GeoLite2-City.mmdb"
+    tar_bytes, sha_hex = _make_tar_and_sha(_standard_indian_entries())
+
+    # 1. Without MaxMind credentials: zero HTTP requests, --ensure exits 0, app boots & degrades gracefully
+    with (
+        patch("services.geoip_updater.httpx.Client") as mock_http_cls,
+        patch.dict(
+            os.environ,
+            {
+                "GEOLITE2_DB_PATH": str(ephemeral_db),
+                "MAXMIND_ACCOUNT_ID": "",
+                "MAXMIND_LICENSE_KEY": "",
+            },
+        ),
+    ):
+        res_no_creds = ensure_geolite2_database()
+        assert res_no_creds.ok is False
+        assert res_no_creds.skipped is True
+        assert res_no_creds.reason == "missing_credentials"
+        assert geoip_updater_main(["--ensure"]) == 0
+        mock_http_cls.assert_not_called()
+
+        app_no_creds = create_app(
+            {
+                "TESTING": False,
+                "DATABASE_URL": f"sqlite:///{(tmp_path / 'boot_no_creds.db').as_posix()}",
+                "GEOIP_MANAGER": GeoIPDatabaseManager(ephemeral_db),
+            }
+        )
+        health_res = app_no_creds.test_client().get("/api/health")
+        assert health_res.status_code == 200
+        assert health_res.get_json()["location"]["source"] == "unavailable"
+        app_no_creds.extensions["geoip_manager"].close()
+
+    # 2. With MaxMind credentials on empty ephemeral filesystem: downloads once, then skips repeated calls
+    download_calls = {"n": 0}
+
+    def _build_good_client(*_args, **_kwargs):
+        download_calls["n"] += 1
+        client = MagicMock()
+        client.get.return_value = MagicMock(status_code=200, text=f"{sha_hex}  GeoLite2-City.tar.gz\n")
+        stream_cm = MagicMock()
+        stream_cm.__enter__.return_value = MagicMock(
+            status_code=200, iter_bytes=lambda chunk_size=65536: [tar_bytes]
+        )
+        stream_cm.__exit__.return_value = False
+        client.stream.return_value = stream_cm
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        return client
+
+    mgr = GeoIPDatabaseManager(ephemeral_db)
+    try:
+        with (
+            patch("services.geoip_updater.httpx.Client", side_effect=_build_good_client),
+            patch.dict(
+                os.environ,
+                {
+                    "GEOLITE2_DB_PATH": str(ephemeral_db),
+                    "MAXMIND_ACCOUNT_ID": "99999",
+                    "MAXMIND_LICENSE_KEY": "valid_lic_1",
+                },
+            ),
+        ):
+            assert geoip_updater_main(["--ensure"]) == 0
+            assert download_calls["n"] == 1
+            assert mgr.lookup_ip("49.36.10.25")["city"] == "Ahmedabad"
+
+            # Subsequent startup / worker invocations see valid fresh DB -> ZERO repeated downloads!
+            second_res = ensure_geolite2_database(manager=mgr)
+            assert second_res.ok is True
+            assert second_res.skipped is True
+            assert second_res.reason == "fresh"
+            assert trigger_background_geolite2_ensure(manager=mgr) is False
+            assert download_calls["n"] == 1
+    finally:
+        mgr.close()
+
+    # 3. Stale DB + failing MaxMind update retains existing DB & activates failure cooldown (no retry storm)
+    stale_epoch = int((datetime.now(UTC) - timedelta(days=10)).timestamp())
+    _write_test_mmdb(ephemeral_db, _standard_indian_entries(), build_epoch=stale_epoch)
+    fail_mgr = GeoIPDatabaseManager(ephemeral_db, max_age_days=45)
+    fail_calls = {"n": 0}
+
+    def _build_503_client(*_args, **_kwargs):
+        fail_calls["n"] += 1
+        client = MagicMock()
+        client.get.return_value = MagicMock(status_code=503, text="service unavailable")
+        client.__enter__.return_value = client
+        client.__exit__.return_value = False
+        return client
+
+    try:
+        with patch("services.geoip_updater.httpx.Client", side_effect=_build_503_client):
+            r_fail = ensure_geolite2_database(
+                target_path=ephemeral_db,
+                account_id="99999",
+                license_key="bad_or_outage_key",
+                manager=fail_mgr,
+                update_interval_days=7,
+                failure_cooldown_s=3600,
+            )
+            assert r_fail.ok is False
+            assert r_fail.preserved_existing is True
+            assert fail_calls["n"] == 1
+            assert fail_mgr.lookup_ip("49.36.10.25")["city"] == "Ahmedabad"
+
+            # Immediate second call with identical creds respects cooldown -> ZERO extra HTTP calls!
+            r_cool = ensure_geolite2_database(
+                target_path=ephemeral_db,
+                account_id="99999",
+                license_key="bad_or_outage_key",
+                manager=fail_mgr,
+                update_interval_days=7,
+                failure_cooldown_s=3600,
+            )
+            assert r_cool.ok is True
+            assert r_cool.skipped is True
+            assert r_cool.reason == "cooldown"
+            assert fail_calls["n"] == 1
+
+        # Fixed credentials immediately bypass stale cooldown and succeed
+        fresh_tar, fresh_sha = _make_tar_and_sha(
+            [
+                (
+                    "49.36.0.0/16",
+                    {
+                        "country": {"iso_code": "IN", "names": {"en": "India"}},
+                        "subdivisions": [{"iso_code": "GJ", "names": {"en": "Gujarat"}}],
+                        "city": {"names": {"en": "Surat"}},
+                        "location": {"latitude": 21.1702, "longitude": 72.8311, "accuracy_radius": 20},
+                    },
+                )
+            ]
+        )
+
+        def _build_recovery_client(*_args, **_kwargs):
+            client = MagicMock()
+            client.get.return_value = MagicMock(status_code=200, text=f"{fresh_sha}  GeoLite2-City.tar.gz\n")
+            stream_cm = MagicMock()
+            stream_cm.__enter__.return_value = MagicMock(
+                status_code=200, iter_bytes=lambda chunk_size=65536: [fresh_tar]
+            )
+            stream_cm.__exit__.return_value = False
+            client.stream.return_value = stream_cm
+            client.__enter__.return_value = client
+            client.__exit__.return_value = False
+            return client
+
+        with patch("services.geoip_updater.httpx.Client", side_effect=_build_recovery_client):
+            r_rec = ensure_geolite2_database(
+                target_path=ephemeral_db,
+                account_id="99999",
+                license_key="fixed_key",
+                manager=fail_mgr,
+                update_interval_days=7,
+                failure_cooldown_s=3600,
+            )
+        assert r_rec.ok is True
+        assert fail_mgr.lookup_ip("49.36.10.25")["city"] == "Surat"
+    finally:
+        fail_mgr.close()
+
+    # 4. Concurrent multi-worker / multi-thread contention runs ONLY ONE download
+    race_db = tmp_path / "race" / "GeoLite2-City.mmdb"
+    race_mgr = GeoIPDatabaseManager(race_db)
+    race_calls = {"n": 0}
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _slow_download_client(*_args, **_kwargs):
+        race_calls["n"] += 1
+        started_ev.set()
+        release_ev.wait(timeout=2.0)
+        return _build_good_client()
+
+    try:
+        with (
+            patch("services.geoip_updater.httpx.Client", side_effect=_slow_download_client),
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            f1 = pool.submit(
+                ensure_geolite2_database,
+                target_path=race_db,
+                account_id="99999",
+                license_key="race_key",
+                manager=race_mgr,
+            )
+            assert started_ev.wait(timeout=2.0)
+            f_others = [
+                pool.submit(
+                    ensure_geolite2_database,
+                    target_path=race_db,
+                    account_id="99999",
+                    license_key="race_key",
+                    manager=race_mgr,
+                )
+                for _ in range(3)
+            ]
+            # Wait briefly so competing callers hit lock contention before f1 finishes
+            other_results = [f.result() for f in f_others]
+            release_ev.set()
+            r1 = f1.result()
+
+        assert r1.ok is True
+        assert race_calls["n"] == 1
+        assert all(r.ok and r.skipped and r.reason in ("in_progress", "fresh") for r in other_results)
+    finally:
+        race_mgr.close()

@@ -353,6 +353,28 @@ class GeoIPDatabaseManager:
             self._file_sig = None
             self._cache.clear()
 
+    def _swap_reader_locked(self, path: Path, sig: tuple[int, int]) -> bool:
+        try:
+            new_reader = geoip2.database.Reader(str(path), mode=_READER_MODE)
+            _ = new_reader.metadata()
+        except Exception as exc:
+            logger.warning("Failed to load GeoLite2-City database '%s': %s", path.name, type(exc).__name__)
+            return False
+
+        old_reader = self._reader
+        self._reader = new_reader
+        self._opened_path = path
+        self._file_sig = sig
+        self._generation += 1
+        self._cache.clear()
+        self._last_warned_missing_path = None
+        if old_reader is not None:
+            try:
+                old_reader.close()
+            except Exception:
+                pass
+        return True
+
     def reload(self) -> bool:
         """Open fresh reader for updated database file and swap atomically without dropping requests."""
         with self._lock:
@@ -361,27 +383,7 @@ class GeoIPDatabaseManager:
                 st = path.stat()
             except OSError:
                 return False
-            sig = (st.st_mtime_ns, st.st_size)
-            try:
-                new_reader = geoip2.database.Reader(str(path), mode=_READER_MODE)
-                _ = new_reader.metadata()
-            except Exception as exc:
-                logger.warning("Failed to load updated GeoLite2 database at '%s': %s", path.name, type(exc).__name__)
-                return False
-
-            old_reader = self._reader
-            self._reader = new_reader
-            self._opened_path = path
-            self._file_sig = sig
-            self._generation += 1
-            self._cache.clear()
-            self._last_warned_missing_path = None
-            if old_reader is not None:
-                try:
-                    old_reader.close()
-                except Exception:
-                    pass
-            return True
+            return self._swap_reader_locked(path, (st.st_mtime_ns, st.st_size))
 
     def _ensure_reader(self) -> tuple[geoip2.database.Reader | None, bool, int, float, bool]:
         path, max_age_days, ttl_s, reject_expired = self._resolve_config()
@@ -405,24 +407,8 @@ class GeoIPDatabaseManager:
             return None, False, self._generation, ttl_s, reject_expired
 
         if self._reader is None or self._opened_path != path or self._file_sig != sig:
-            try:
-                new_reader = geoip2.database.Reader(str(path), mode=_READER_MODE)
-                _ = new_reader.metadata()
-            except Exception as exc:
-                logger.warning("Invalid GeoLite2-City database '%s': %s", path.name, type(exc).__name__)
+            if not self._swap_reader_locked(path, sig):
                 return self._reader, False, self._generation, ttl_s, reject_expired
-            old_reader = self._reader
-            self._reader = new_reader
-            self._opened_path = path
-            self._file_sig = sig
-            self._generation += 1
-            self._cache.clear()
-            self._last_warned_missing_path = None
-            if old_reader is not None:
-                try:
-                    old_reader.close()
-                except Exception:
-                    pass
 
         is_expired = False
         if self._reader is not None:
