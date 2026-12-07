@@ -953,7 +953,11 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
             ):
                 res = cf_client.get(
                     "/api/health",
-                    headers={"CF-Connecting-IP": "49.36.10.25", "X-Forwarded-For": xff},
+                    headers={
+                        "CF-Connecting-IP": "49.36.10.25",
+                        "CF-Ray": "8f1234567890abcd-BOM",
+                        "X-Forwarded-For": xff,
+                    },
                     environ_base={"REMOTE_ADDR": "10.28.242.133"},
                 ).get_json()
                 assert res["location"]["city"] == "Ahmedabad"
@@ -964,7 +968,7 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
             # 3b. Direct untrusted public peer spoofing CF-Connecting-IP -> ignored!
             r_untrusted = cf_client.get(
                 "/api/health",
-                headers={"CF-Connecting-IP": "49.36.10.25"},
+                headers={"CF-Connecting-IP": "49.36.10.25", "CF-Ray": "8f1234567890abcd-BOM"},
                 environ_base={"REMOTE_ADDR": "103.21.124.8"},
             ).get_json()
             assert r_untrusted["location"]["city"] == "New Delhi"
@@ -977,7 +981,11 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
             ):
                 r_bad = cf_client.get(
                     "/api/health",
-                    headers={"CF-Connecting-IP": bad_cf, "X-Forwarded-For": "103.21.124.8"},
+                    headers={
+                        "CF-Connecting-IP": bad_cf,
+                        "CF-Ray": "8f1234567890abcd-BOM",
+                        "X-Forwarded-For": "103.21.124.8, 10.226.90.65",
+                    },
                     environ_base={"REMOTE_ADDR": "10.28.242.133"},
                 ).get_json()
                 assert r_bad["location"]["source"] == "unavailable"
@@ -985,7 +993,17 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
                 assert r_bad["geoip"]["client_ip_class"] == expected_cls
                 assert r_bad["geoip"]["lookup_outcome"] == "invalid_client_ip"
 
-            # 3d. Missing CF-Connecting-IP -> falls back cleanly to ProxyFix
+            # 3d. Direct-origin access through private internal peer with forged CF-Connecting-IP (no CF provenance)
+            r_direct_priv = cf_client.get(
+                "/api/health",
+                headers={"CF-Connecting-IP": "49.36.10.25", "X-Forwarded-For": "10.226.90.65"},
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            ).get_json()
+            assert r_direct_priv["location"]["source"] == "unavailable"
+            assert r_direct_priv["geoip"]["ip_extraction_source"] == "proxy_fix"
+            assert r_direct_priv["geoip"]["client_ip_class"] == "private_or_reserved"
+
+            # 3e. Missing CF-Connecting-IP -> falls back cleanly to ProxyFix
             r_missing_cf = cf_client.get(
                 "/api/health",
                 headers={"X-Forwarded-For": "10.226.90.65"},

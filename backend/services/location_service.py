@@ -157,7 +157,12 @@ def extract_client_ip_with_source(
 
     if trust_cf_connecting_ip and trusted_internal_peer:
         cf_header = flask_request.headers.get("CF-Connecting-IP")
-        if cf_header is not None and cf_header.strip():
+        cf_ray = (flask_request.headers.get("CF-Ray") or "").strip()
+        xff_raw = (flask_request.headers.get("X-Forwarded-For") or "").strip()
+        has_public_xff = any(
+            classify_client_ip(part)[1] == "public" for part in xff_raw.split(",") if part.strip()
+        )
+        if cf_header is not None and cf_header.strip() and cf_ray and has_public_xff:
             cf_norm, cf_class = classify_client_ip(cf_header)
             return cf_norm, cf_class, "cf_connecting_ip"
 
