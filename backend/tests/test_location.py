@@ -814,6 +814,8 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
                 "database_expired": False,
                 "database_available": True,
                 "trusted_proxy_hops": 1,
+                "trust_cf_connecting_ip": False,
+                "ip_extraction_source": "proxy_fix",
                 "client_ip_class": "public",
                 "lookup_outcome": "found",
             }
@@ -874,3 +876,126 @@ def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path
         assert "HTTP request timeout" in log_text
     finally:
         app.extensions["geoip_manager"].close()
+
+
+def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, caplog):
+    """
+    Verify defense-in-depth CF-Connecting-IP handling:
+    - Ignored on direct requests (TRUSTED_PROXY_COUNT=0) even if TRUST_CF_CONNECTING_IP=True
+    - Ignored when immediate TCP peer is public/untrusted (anti-bypass)
+    - Ignored when TRUST_CF_CONNECTING_IP=False (default)
+    - Rejects forged private/comma-injected CF-Connecting-IP without falling back to XFF
+    - Works reliably across variable-length X-Forwarded-For chains behind internal Render peer
+    - Falls back cleanly to ProxyFix when CF-Connecting-IP is missing
+    - Never logs raw IPs or forwarding headers
+    """
+    db_file = _write_test_mmdb(tmp_path / "GeoLite2-City.mmdb", _standard_indian_entries())
+    mgr = GeoIPDatabaseManager(db_file)
+    try:
+        # 1. Direct request (TRUSTED_PROXY_COUNT=0) -> forged CF-Connecting-IP ignored
+        direct_app = create_app(
+            {
+                "TESTING": True,
+                "TRUSTED_PROXY_COUNT": 0,
+                "TRUST_CF_CONNECTING_IP": True,
+                "GEOIP_MANAGER": mgr,
+            }
+        )
+        direct_client = direct_app.test_client()
+        r_direct = direct_client.get(
+            "/api/health",
+            headers={"CF-Connecting-IP": "49.36.10.25", "X-Forwarded-For": "103.21.124.8"},
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        ).get_json()
+        assert r_direct["location"]["source"] == "unavailable"
+        assert r_direct["geoip"]["ip_extraction_source"] == "direct"
+        assert r_direct["geoip"]["client_ip_class"] == "private_or_reserved"
+
+        # 2. Default TRUST_CF_CONNECTING_IP=False behind proxy -> CF-Connecting-IP ignored
+        default_app = create_app(
+            {
+                "TESTING": True,
+                "TRUSTED_PROXY_COUNT": 1,
+                "TRUST_CF_CONNECTING_IP": False,
+                "GEOIP_MANAGER": mgr,
+            }
+        )
+        r_default = (
+            default_app.test_client()
+            .get(
+                "/api/health",
+                headers={"CF-Connecting-IP": "49.36.10.25", "X-Forwarded-For": "10.226.90.65"},
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            )
+            .get_json()
+        )
+        assert r_default["location"]["source"] == "unavailable"
+        assert r_default["geoip"]["ip_extraction_source"] == "proxy_fix"
+        assert r_default["geoip"]["client_ip_class"] == "private_or_reserved"
+
+        # 3. Trusted proxy + TRUST_CF_CONNECTING_IP=True
+        cf_app = create_app(
+            {
+                "TESTING": True,
+                "TRUSTED_PROXY_COUNT": 1,
+                "TRUST_CF_CONNECTING_IP": True,
+                "GEOIP_MANAGER": mgr,
+            }
+        )
+        cf_client = cf_app.test_client()
+
+        with caplog.at_level("INFO"):
+            # 3a. Variable-length XFF chains (2, 3, 4 hops) behind internal Render peer -> picks CF-Connecting-IP
+            for xff in (
+                "49.36.10.25, 10.226.90.65",
+                "49.36.10.25, 172.71.195.123, 10.226.90.65",
+                "103.21.124.8, 49.36.10.25, 172.71.195.123, 10.226.90.65",
+            ):
+                res = cf_client.get(
+                    "/api/health",
+                    headers={"CF-Connecting-IP": "49.36.10.25", "X-Forwarded-For": xff},
+                    environ_base={"REMOTE_ADDR": "10.28.242.133"},
+                ).get_json()
+                assert res["location"]["city"] == "Ahmedabad"
+                assert res["geoip"]["ip_extraction_source"] == "cf_connecting_ip"
+                assert res["geoip"]["client_ip_class"] == "public"
+                assert res["geoip"]["lookup_outcome"] == "found"
+
+            # 3b. Direct untrusted public peer spoofing CF-Connecting-IP -> ignored!
+            r_untrusted = cf_client.get(
+                "/api/health",
+                headers={"CF-Connecting-IP": "49.36.10.25"},
+                environ_base={"REMOTE_ADDR": "103.21.124.8"},
+            ).get_json()
+            assert r_untrusted["location"]["city"] == "New Delhi"
+            assert r_untrusted["geoip"]["ip_extraction_source"] == "proxy_fix"
+
+            # 3c. Forged private or comma-injected CF-Connecting-IP -> rejected, never falls back to XFF
+            for bad_cf, expected_cls in (
+                ("10.0.0.99", "private_or_reserved"),
+                ("49.36.10.25, 103.21.124.8", "invalid"),
+            ):
+                r_bad = cf_client.get(
+                    "/api/health",
+                    headers={"CF-Connecting-IP": bad_cf, "X-Forwarded-For": "103.21.124.8"},
+                    environ_base={"REMOTE_ADDR": "10.28.242.133"},
+                ).get_json()
+                assert r_bad["location"]["source"] == "unavailable"
+                assert r_bad["geoip"]["ip_extraction_source"] == "cf_connecting_ip"
+                assert r_bad["geoip"]["client_ip_class"] == expected_cls
+                assert r_bad["geoip"]["lookup_outcome"] == "invalid_client_ip"
+
+            # 3d. Missing CF-Connecting-IP -> falls back cleanly to ProxyFix
+            r_missing_cf = cf_client.get(
+                "/api/health",
+                headers={"X-Forwarded-For": "10.226.90.65"},
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            ).get_json()
+            assert r_missing_cf["location"]["source"] == "unavailable"
+            assert r_missing_cf["geoip"]["ip_extraction_source"] == "proxy_fix"
+            assert r_missing_cf["geoip"]["client_ip_class"] == "private_or_reserved"
+
+        for sensitive in ("49.36.10.25", "103.21.124.8", "172.71.195.123", "10.226.90.65", "10.28.242.133"):
+            assert sensitive not in caplog.text
+    finally:
+        mgr.close()

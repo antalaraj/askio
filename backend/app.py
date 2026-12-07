@@ -50,9 +50,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         proxy_hops = int(proxy_raw)
     except (TypeError, ValueError):
         proxy_hops = 0
+    trust_cf_ip = bool(
+        flask_app.config.get("TRUST_CF_CONNECTING_IP", settings.trust_cf_connecting_ip)
+    )
+    flask_app.config["TRUST_CF_CONNECTING_IP"] = trust_cf_ip
+
     if 0 < proxy_hops <= MAX_TRUSTED_PROXIES:
         flask_app.config["EFFECTIVE_TRUSTED_PROXY_COUNT"] = proxy_hops
-        flask_app.wsgi_app = ProxyFix(  # type: ignore[method-assign]
+        inner_wsgi = ProxyFix(
             flask_app.wsgi_app,
             x_for=proxy_hops,
             x_proto=proxy_hops,
@@ -60,6 +65,12 @@ def create_app(test_config: dict | None = None) -> Flask:
             x_port=proxy_hops,
             x_prefix=proxy_hops,
         )
+
+        def _capture_peer_wsgi(environ, start_response):
+            environ["askio.peer_addr"] = environ.get("REMOTE_ADDR", "")
+            return inner_wsgi(environ, start_response)
+
+        flask_app.wsgi_app = _capture_peer_wsgi  # type: ignore[method-assign]
     else:
         flask_app.config["EFFECTIVE_TRUSTED_PROXY_COUNT"] = 0
 
@@ -114,6 +125,8 @@ def create_app(test_config: dict | None = None) -> Flask:
             loc_record, loc_diag = resolve_request_location_with_diagnostics(
                 request,
                 manager=flask_app.extensions.get("geoip_manager"),
+                trust_cf_connecting_ip=bool(flask_app.config.get("TRUST_CF_CONNECTING_IP", False)),
+                trusted_proxy_hops=int(flask_app.config.get("EFFECTIVE_TRUSTED_PROXY_COUNT", 0)),
             )
             g.location_context = loc_record
             g.location_diagnostics = loc_diag

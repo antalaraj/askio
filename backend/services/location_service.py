@@ -132,6 +132,40 @@ def normalize_peer_ip(raw_ip: str | None) -> str | None:
         return None
 
 
+def extract_client_ip_with_source(
+    flask_request: Request,
+    *,
+    trust_cf_connecting_ip: bool = False,
+    trusted_proxy_hops: int = 0,
+) -> tuple[str | None, str, str]:
+    """
+    Extract client IP safely with proxy-chain verification.
+    Returns `(normalized_public_ip, ip_class, ip_source)` where `ip_source` is
+    `"cf_connecting_ip"`, `"proxy_fix"`, or `"direct"`.
+
+    `CF-Connecting-IP` is ONLY accepted when:
+    1. `trust_cf_connecting_ip` is explicitly enabled (`TRUST_CF_CONNECTING_IP=true`),
+    2. `trusted_proxy_hops > 0` (`TRUSTED_PROXY_COUNT > 0`), and
+    3. The immediate TCP socket peer (`askio.peer_addr`) is a private/internal proxy IP
+       (preventing direct external callers from spoofing `CF-Connecting-IP`).
+    """
+    peer_raw = flask_request.environ.get("askio.peer_addr")
+    if peer_raw is None:
+        peer_raw = flask_request.remote_addr
+    _, peer_class = classify_client_ip(peer_raw)
+    trusted_internal_peer = trusted_proxy_hops > 0 and peer_class == "private_or_reserved"
+
+    if trust_cf_connecting_ip and trusted_internal_peer:
+        cf_header = flask_request.headers.get("CF-Connecting-IP")
+        if cf_header is not None and cf_header.strip():
+            cf_norm, cf_class = classify_client_ip(cf_header)
+            return cf_norm, cf_class, "cf_connecting_ip"
+
+    source = "proxy_fix" if trusted_proxy_hops > 0 else "direct"
+    norm_ip, ip_class = classify_client_ip(flask_request.remote_addr)
+    return norm_ip, ip_class, source
+
+
 def extract_trusted_client_ip_with_class(flask_request: Request) -> tuple[str | None, str]:
     """
     Extract normalized public client IP strictly from Flask `request.remote_addr`
@@ -605,17 +639,38 @@ def resolve_request_location_with_diagnostics(
     flask_request: Request,
     *,
     manager: GeoIPDatabaseManager | None = None,
+    trust_cf_connecting_ip: bool = False,
+    trusted_proxy_hops: int = 0,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract trusted client IP from request and return `(location_record, safe_diagnostics)`."""
     mgr = manager or get_geoip_manager()
-    return mgr.lookup_ip_with_diagnostics(flask_request.remote_addr)
+    norm_ip, ip_class, ip_source = extract_client_ip_with_source(
+        flask_request,
+        trust_cf_connecting_ip=trust_cf_connecting_ip,
+        trusted_proxy_hops=trusted_proxy_hops,
+    )
+    if not norm_ip:
+        record, diag = mgr.lookup_ip_with_diagnostics(None)
+        diag["client_ip_class"] = ip_class
+        diag["ip_extraction_source"] = ip_source
+        return record, diag
+    record, diag = mgr.lookup_ip_with_diagnostics(norm_ip)
+    diag["ip_extraction_source"] = ip_source
+    return record, diag
 
 
 def resolve_request_location(
     flask_request: Request,
     *,
     manager: GeoIPDatabaseManager | None = None,
+    trust_cf_connecting_ip: bool = False,
+    trusted_proxy_hops: int = 0,
 ) -> dict[str, Any]:
     """Extract trusted client IP from request and resolve canonical approximate location."""
-    record, _ = resolve_request_location_with_diagnostics(flask_request, manager=manager)
+    record, _ = resolve_request_location_with_diagnostics(
+        flask_request,
+        manager=manager,
+        trust_cf_connecting_ip=trust_cf_connecting_ip,
+        trusted_proxy_hops=trusted_proxy_hops,
+    )
     return record

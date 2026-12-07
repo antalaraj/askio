@@ -89,6 +89,7 @@ class AppSettings:
     rate_limit_max_requests: int
     max_content_length_bytes: int
     trusted_proxy_count: int
+    trust_cf_connecting_ip: bool
     geolite2_db_path: str
     geolite2_max_age_days: int
     geolite2_cache_ttl_s: int
@@ -173,6 +174,8 @@ def load_settings() -> AppSettings:
         rate_limit_max_requests=int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "35")),
         max_content_length_bytes=6 * 1024 * 1024,
         trusted_proxy_count=trusted_proxy_count,
+        trust_cf_connecting_ip=os.getenv("TRUST_CF_CONNECTING_IP", "false").strip().lower()
+        in ("true", "1", "yes"),
         geolite2_db_path=geolite2_db_path,
         geolite2_max_age_days=max_age_days,
         geolite2_cache_ttl_s=cache_ttl_s,
