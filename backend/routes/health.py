@@ -60,7 +60,7 @@ def health_check():
 
     location_ctx, location_diag = _current_location_and_diag()
     manager = current_app.extensions.get("geoip_manager") or get_geoip_manager()
-    mgr_status = manager.status()
+    mgr_status = manager.status(initialize=False)
     trusted_proxy_hops = int(
         current_app.config.get("EFFECTIVE_TRUSTED_PROXY_COUNT", settings.trusted_proxy_count)
     )
