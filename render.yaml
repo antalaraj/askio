@@ -6,7 +6,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -c requirements.lock -r requirements.txt
-    startCommand: alembic upgrade head && gunicorn -c gunicorn.conf.py app:app
+    startCommand: alembic upgrade head && python -m services.geoip_updater --ensure && gunicorn -c gunicorn.conf.py app:app
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
@@ -25,6 +25,10 @@ services:
         sync: false
       - key: FRONTEND_URL
         value: "https://askio-ai.onrender.com,https://askio-frontend.onrender.com"
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: GEOLITE2_DB_PATH
+        value: /tmp/askio-geoip/GeoLite2-City.mmdb
 
   # Frontend Static Site (React + Vite)
   - type: web

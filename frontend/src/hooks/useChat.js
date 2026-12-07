@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { streamChatMessage, checkBackendHealth, uploadDocument } from '../services/chatService';
-import { getClientContext } from '../utils/location';
+import { getClientContext, setDetectedLocation } from '../utils/location';
 
 const TOOL_STATUS_LABELS = {
   web_search: 'Searching the web...',
@@ -55,6 +55,9 @@ export function useChat({ activeConversation, updateActiveMessages, authUser = n
     let mounted = true;
     checkBackendHealth().then((health) => {
       if (mounted) {
+        if (health?.location) {
+          setDetectedLocation(health.location);
+        }
         setBackendHealth(health);
       }
     });

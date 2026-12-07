@@ -1,7 +1,11 @@
 import os
 import re
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+MAX_TRUSTED_PROXIES = 5
 
 _SECRET_PATTERN = re.compile(r"(gsk_[A-Za-z0-9]{10,}|tvly-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]+)")
 
@@ -48,6 +52,25 @@ def normalize_database_url(raw_url: str | None) -> str:
     return url
 
 
+def default_geolite2_db_path() -> str:
+    """Return safe default path outside the Git repository for the GeoLite2-City database."""
+    return str(Path(tempfile.gettempdir()) / "askio-geoip" / "GeoLite2-City.mmdb")
+
+
+def parse_trusted_proxy_count(raw_value: str | None, *, default_count: int = 0) -> int:
+    """Parse and safely bound TRUSTED_PROXY_COUNT to prevent X-Forwarded-For spoofing."""
+    text = (raw_value or "").strip()
+    if not text:
+        return max(0, min(default_count, MAX_TRUSTED_PROXIES))
+    try:
+        parsed = int(text)
+    except ValueError:
+        return 0
+    if parsed < 0 or parsed > MAX_TRUSTED_PROXIES:
+        return 0
+    return parsed
+
+
 @dataclass(frozen=True)
 class AppSettings:
     flask_env: str
@@ -65,6 +88,16 @@ class AppSettings:
     rate_limit_window_s: int
     rate_limit_max_requests: int
     max_content_length_bytes: int
+    trusted_proxy_count: int
+    geolite2_db_path: str
+    geolite2_max_age_days: int
+    geolite2_cache_ttl_s: int
+    geolite2_reject_expired: bool
+    geolite2_auto_update: bool
+    geolite2_update_interval_days: int
+    geolite2_failure_cooldown_s: int
+    maxmind_account_id: str
+    maxmind_license_key: str
 
 
 def load_settings() -> AppSettings:
@@ -99,6 +132,29 @@ def load_settings() -> AppSettings:
         if k.strip() and k.strip() != primary_groq_key
     )
 
+    is_render = os.getenv("RENDER", "").strip().lower() == "true"
+    trusted_proxy_count = parse_trusted_proxy_count(
+        os.getenv("TRUSTED_PROXY_COUNT"),
+        default_count=1 if is_render else 0,
+    )
+    geolite2_db_path = os.getenv("GEOLITE2_DB_PATH", "").strip() or default_geolite2_db_path()
+    try:
+        max_age_days = max(1, int(os.getenv("GEOLITE2_MAX_AGE_DAYS", "45")))
+    except ValueError:
+        max_age_days = 45
+    try:
+        cache_ttl_s = max(0, int(os.getenv("GEOLITE2_CACHE_TTL_S", "900")))
+    except ValueError:
+        cache_ttl_s = 900
+    try:
+        update_interval_days = max(1, int(os.getenv("GEOLITE2_UPDATE_INTERVAL_DAYS", "7")))
+    except ValueError:
+        update_interval_days = 7
+    try:
+        failure_cooldown_s = max(0, int(os.getenv("GEOLITE2_FAILURE_COOLDOWN_S", "3600")))
+    except ValueError:
+        failure_cooldown_s = 3600
+
     return AppSettings(
         flask_env=flask_env,
         is_production=is_prod,
@@ -116,4 +172,16 @@ def load_settings() -> AppSettings:
         rate_limit_window_s=int(os.getenv("RATE_LIMIT_WINDOW_S", "60")),
         rate_limit_max_requests=int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "35")),
         max_content_length_bytes=6 * 1024 * 1024,
+        trusted_proxy_count=trusted_proxy_count,
+        geolite2_db_path=geolite2_db_path,
+        geolite2_max_age_days=max_age_days,
+        geolite2_cache_ttl_s=cache_ttl_s,
+        geolite2_reject_expired=os.getenv("GEOLITE2_REJECT_EXPIRED", "false").strip().lower()
+        in ("true", "1", "yes"),
+        geolite2_auto_update=os.getenv("GEOLITE2_AUTO_UPDATE", "true").strip().lower()
+        not in ("false", "0", "no"),
+        geolite2_update_interval_days=update_interval_days,
+        geolite2_failure_cooldown_s=failure_cooldown_s,
+        maxmind_account_id=os.getenv("MAXMIND_ACCOUNT_ID", "").strip(),
+        maxmind_license_key=os.getenv("MAXMIND_LICENSE_KEY", "").strip(),
     )

@@ -22,6 +22,16 @@ Never commit `.env` files containing real credentials to version control.
 | `PORT` | No | `5000` | HTTP server port. |
 | `WEB_CONCURRENCY` | No | `2` | Gunicorn worker process count (used by `gunicorn.conf.py`). |
 | `GUNICORN_THREADS` | No | `4` | Gunicorn threads per gthread worker (used by `gunicorn.conf.py`). |
+| `TRUSTED_PROXY_COUNT` | No | `0` (`1` if `RENDER=true`) | Exact number of trusted reverse-proxy hops (`0..5`) for Werkzeug `ProxyFix` (`1` on Render). Never set higher than verified infrastructure proxies. |
+| `GEOLITE2_DB_PATH` | No | System temp `/askio-geoip/GeoLite2-City.mmdb` | Path outside Git to local MaxMind `GeoLite2-City.mmdb` database file. |
+| `GEOLITE2_AUTO_UPDATE` | No | `true` | Enables non-blocking background initialization/refresh on startup when `MAXMIND_*` creds are set. |
+| `GEOLITE2_UPDATE_INTERVAL_DAYS` | No | `7` | Minimum DB age in days before `--ensure`/background startup refreshes `.mmdb` (prevents repeated downloads). |
+| `GEOLITE2_FAILURE_COOLDOWN_S` | No | `3600` | Minimum cooldown seconds after a failed download before retrying identical credentials. |
+| `GEOLITE2_MAX_AGE_DAYS` | No | `45` | Threshold after which an aging `.mmdb` logs a warning and downgrades IP confidence to `low`. |
+| `GEOLITE2_CACHE_TTL_S` | No | `900` | TTL (seconds) for salted HMAC-SHA256 IP location cache entries. |
+| `GEOLITE2_REJECT_EXPIRED` | No | `false` | If `true`, return `unavailable` instead of degraded low-confidence lookups when DB exceeds `GEOLITE2_MAX_AGE_DAYS`. |
+| `MAXMIND_ACCOUNT_ID` | No | `""` | Free MaxMind Account ID (used strictly by `python -m services.geoip_updater`; never exposed to client). |
+| `MAXMIND_LICENSE_KEY` | No | `""` | Free MaxMind License Key (used strictly by `python -m services.geoip_updater`; never committed or logged). |
 
 ## Internal, Platform & Test-Only Variables
 

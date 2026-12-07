@@ -1,47 +1,56 @@
+"""
+Local MaxMind GeoLite2 City IP geolocation, trusted client IP extraction,
+canonical location normalization, and privacy-conscious bounded caching.
+
+Includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
+"""
+
+import hashlib
+import hmac
+import ipaddress
 import logging
 import math
-import re
+import os
+import threading
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus
 
-import httpx
+import geoip2.database
+import geoip2.errors
+import maxminddb
+from flask import Request
+
+from core.config import default_geolite2_db_path, load_settings
 
 logger = logging.getLogger("Askio.location")
+_READER_MODE = geoip2.database.MODE_MEMORY if os.name == "nt" else geoip2.database.MODE_AUTO
 
-_SUBDISTRICT_DESC_RE = re.compile(
-    r"\b(?:taluka|tehsil|tahsil|mandal|sub-?district|block|circle)\b",
-    re.IGNORECASE,
-)
-_GENUINE_SETTLEMENT_DESC_RE = re.compile(
-    r"\b(?:city|town|village|municipality|municipal corporation|metropolis|capital)\b",
-    re.IGNORECASE,
-)
-_DISTRICT_SUFFIX_RE = re.compile(
-    r"\s+(?:urban\s+|rural\s+|suburban\s+|metropolitan\s+)?district$",
-    re.IGNORECASE,
-)
+MAX_IP_CACHE_ENTRIES = 1024
+DEFAULT_CACHE_TTL_S = 900.0
+DEFAULT_MAX_DB_AGE_DAYS = 45
 
-MAX_RESPONSE_BYTES = 131_072
-REVERSE_CACHE_TTL_S = 1800.0
-IP_CACHE_TTL_S = 900.0
-COORD_STALE_AGE_S = 1800.0
-COARSE_GPS_ACCURACY_M = 2000.0
+_CGNAT_V4_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_TEST_NETS_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_BENCHMARK_NET_V6 = ipaddress.IPv6Network("2001:db8::/32")
 
-# Bounded caches with TTL expiration
-_reverse_geocode_cache: dict[tuple[float, float], tuple[float, dict[str, Any]]] = {}
-_ip_location_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-_city_search_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
-_last_nominatim_call_monotonic: float = 0.0
+# Ephemeral per-process salt ensures cache keys are non-reversible HMAC digests (never raw IPs)
+_CACHE_PROCESS_SALT = os.urandom(32)
+
+VALID_SOURCES = frozenset({"ip_geolocation", "user_query", "unavailable"})
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _strip_district_suffix(name: str | None) -> str:
-    return _DISTRICT_SUFFIX_RE.sub("", (name or "").strip()).strip()
 
 
 def _is_valid_coords(lat: Any, lon: Any) -> bool:
@@ -54,586 +63,466 @@ def _is_valid_coords(lat: Any, lon: Any) -> bool:
         return False
     if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
         return False
-    # Reject (0.0, 0.0) uninitialized "null island" coordinates
     if abs(lat_f) < 1e-6 and abs(lon_f) < 1e-6:
         return False
     return True
 
 
-def classify_gps_accuracy(accuracy_m: float | None) -> str:
+def normalize_public_ip(raw_ip: str | None) -> str | None:
     """
-    Classify browser-reported GPS accuracy radius (application quality thresholds,
-    never a guarantee of physical location).
+    Validate and normalize an IPv4 or IPv6 address for GeoLite2 lookup.
+    Rejects malformed, loopback, private, CGNAT, link-local, multicast,
+    documentation/test-net, reserved, and unspecified addresses.
     """
-    if accuracy_m is None or not math.isfinite(accuracy_m) or accuracy_m < 0:
-        return "unknown"
-    if accuracy_m <= 25:
-        return "excellent"
-    if accuracy_m <= 100:
-        return "good"
-    if accuracy_m <= 500:
-        return "moderate"
-    if accuracy_m <= 2000:
-        return "low"
-    return "very_low"
+    text = (raw_ip or "").strip()
+    if not text or len(text) > 64:
+        return None
+    # Reject zone-indexed link-local or comma-injected multi-value strings
+    if "," in text or "%" in text:
+        return None
+
+    try:
+        addr: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or not addr.is_global
+    ):
+        return None
+
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CGNAT_V4_NETWORK or any(addr in net for net in _TEST_NETS_V4):
+            return None
+    elif addr in _BENCHMARK_NET_V6:
+        return None
+
+    return addr.compressed
 
 
-def _parse_iso_age_seconds(timestamp: str | None) -> float | None:
-    if not timestamp or not isinstance(timestamp, str):
+def normalize_peer_ip(raw_ip: str | None) -> str | None:
+    """Validate syntax of peer IP (used for rate-limit keys; may include localhost/private)."""
+    text = (raw_ip or "").strip()
+    if not text or len(text) > 64 or "," in text:
         return None
     try:
-        cleaned = timestamp.strip()
-        if cleaned.endswith("Z"):
-            cleaned = cleaned[:-1] + "+00:00"
-        dt = datetime.fromisoformat(cleaned)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        return max(0.0, (datetime.now(UTC) - dt).total_seconds())
+        addr = ipaddress.ip_address(text.split("%", 1)[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.compressed
     except ValueError:
         return None
 
 
-def evaluate_location_quality(
+def extract_trusted_client_ip(flask_request: Request) -> str | None:
+    """
+    Extract normalized public client IP strictly from Flask `request.remote_addr`.
+    Proxy headers are honored ONLY via Werkzeug ProxyFix when TRUSTED_PROXY_COUNT > 0.
+    Never reads raw X-Forwarded-For or user-supplied IP parameters.
+    """
+    return normalize_public_ip(flask_request.remote_addr)
+
+
+def extract_rate_limit_key(flask_request: Request) -> str:
+    """Return normalized peer IP digest/string for rate limiting without logging raw IPs."""
+    peer = normalize_peer_ip(flask_request.remote_addr)
+    return peer or "unknown"
+
+
+def hash_ip_cache_key(normalized_ip: str) -> str:
+    """Compute a non-reversible keyed HMAC-SHA256 digest for IP cache entries."""
+    return hmac.new(_CACHE_PROCESS_SALT, normalized_ip.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def evaluate_ip_confidence(
     *,
-    latitude: float | None,
-    longitude: float | None,
-    accuracy_m: float | None,
+    city: str | None,
+    state_or_region: str | None,
+    country: str | None,
+    coords_valid: bool,
+    accuracy_radius_km: float | None,
     source: str,
-    geocoding_confidence: str = "medium",
-    timestamp: str | None = None,
-) -> dict[str, Any]:
+    is_database_expired: bool = False,
+) -> str:
     """
-    Evaluate coordinate validity, freshness, GPS accuracy tier, and overall
-    location confidence without conflating GPS precision with geocoder confidence.
+    Compute honest confidence tier for location estimates without overclaiming GPS precision.
     """
-    coords_valid = _is_valid_coords(latitude, longitude)
-    age_s = _parse_iso_age_seconds(timestamp)
-    is_stale = age_s is not None and age_s > COORD_STALE_AGE_S
-
-    if source == "manual":
-        return {
-            "coords_valid": coords_valid,
-            "accuracy_quality": "user_selected",
-            "geocoding_confidence": "high" if coords_valid else "low",
-            "confidence": "medium" if coords_valid else "low",
-            "is_stale": False,
-        }
-
-    if source == "ip":
-        return {
-            "coords_valid": coords_valid,
-            "accuracy_quality": "approximate_ip",
-            "geocoding_confidence": geocoding_confidence if coords_valid else "low",
-            "confidence": "low",
-            "is_stale": is_stale,
-        }
-
-    if source == "gps" and coords_valid:
-        acc_quality = classify_gps_accuracy(accuracy_m)
-        if is_stale or acc_quality in ("very_low", "low", "unknown") or geocoding_confidence == "low":
-            overall = "low"
-        elif acc_quality == "moderate" or geocoding_confidence == "medium":
-            overall = "medium"
-        else:
-            overall = "high"
-        return {
-            "coords_valid": True,
-            "accuracy_quality": acc_quality,
-            "geocoding_confidence": geocoding_confidence,
-            "confidence": overall,
-            "is_stale": is_stale,
-        }
-
-    return {
-        "coords_valid": False,
-        "accuracy_quality": "unavailable",
-        "geocoding_confidence": "low",
-        "confidence": "low",
-        "is_stale": False,
-    }
+    if source == "user_query":
+        return "user_specified" if city else "unavailable"
+    if source != "ip_geolocation":
+        return "unavailable"
+    if not any((city, state_or_region, country)) and not coords_valid:
+        return "unavailable"
+    if is_database_expired or not city or not coords_valid or accuracy_radius_km is None:
+        return "low"
+    if accuracy_radius_km <= 50.0:
+        return "medium"
+    if accuracy_radius_km <= 200.0:
+        return "low"
+    return "very_low"
 
 
 def build_location_record(
     *,
-    latitude: float | None = None,
-    longitude: float | None = None,
-    accuracy_m: float | None = None,
-    locality: str | None = None,
-    neighbourhood: str | None = None,
-    subdistrict: str | None = None,
-    city: str = "",
-    district: str | None = None,
-    state: str | None = None,
     country: str | None = None,
     country_code: str | None = None,
-    postal_code: str | None = None,
-    timezone_name: str | None = None,
-    source: str = "gps",
-    geocoding_confidence: str = "medium",
-    timestamp: str | None = None,
+    state_or_region: str | None = None,
+    district: str | None = None,
+    city: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    timezone: str | None = None,
+    accuracy_radius_km: float | None = None,
+    source: str = "unavailable",
+    confidence: str | None = None,
+    detected_at: str | None = None,
+    is_database_expired: bool = False,
 ) -> dict[str, Any]:
-    """Create a canonical normalized Askio location record."""
-    clean_source = source if source in ("gps", "ip", "manual") else "unavailable"
-    ts = timestamp or _utc_now_iso()
-    quality = evaluate_location_quality(
-        latitude=latitude,
-        longitude=longitude,
-        accuracy_m=accuracy_m,
-        source=clean_source,
-        geocoding_confidence=geocoding_confidence,
-        timestamp=ts,
+    """Build canonical Askio location context matching strict schema and source labels."""
+    clean_source = source if source in VALID_SOURCES else "unavailable"
+    clean_country = (country or "").strip()[:100] or None
+    clean_cc = (country_code or "").strip().upper()[:8] or None
+    clean_region = (state_or_region or "").strip()[:100] or None
+    clean_district = (district or "").strip()[:100] or None
+    clean_city = (city or "").strip()[:120] or None
+    clean_tz = (timezone or "").strip()[:80] or None
+    coords_valid = _is_valid_coords(latitude, longitude)
+
+    clean_radius: float | None = None
+    if accuracy_radius_km is not None:
+        try:
+            rad_f = float(accuracy_radius_km)
+            if math.isfinite(rad_f) and rad_f >= 0:
+                clean_radius = round(rad_f, 1)
+        except (TypeError, ValueError):
+            clean_radius = None
+
+    has_any_geo = bool(clean_city or clean_region or clean_country or coords_valid)
+    effective_source = clean_source if has_any_geo or clean_source == "user_query" else "unavailable"
+
+    resolved_confidence = confidence or evaluate_ip_confidence(
+        city=clean_city,
+        state_or_region=clean_region,
+        country=clean_country,
+        coords_valid=coords_valid,
+        accuracy_radius_km=clean_radius,
+        source=effective_source,
+        is_database_expired=is_database_expired,
     )
 
-    if clean_source == "manual":
-        status = "MANUALLY_SELECTED" if quality["coords_valid"] else "LOCATION_UNAVAILABLE"
-    elif clean_source == "ip":
-        status = "IP_ESTIMATED" if quality["coords_valid"] else "LOCATION_UNAVAILABLE"
-    elif clean_source == "gps" and quality["coords_valid"]:
-        status = "AUTO_DETECTED"
-    else:
-        status = "LOCATION_UNAVAILABLE"
-
-    coords_valid = bool(quality["coords_valid"])
     return {
+        "country": clean_country,
+        "country_code": clean_cc,
+        "state_or_region": clean_region,
+        "district": clean_district,
+        "city": clean_city,
         "latitude": round(float(latitude), 6) if (coords_valid and latitude is not None) else None,
         "longitude": round(float(longitude), 6) if (coords_valid and longitude is not None) else None,
-        "accuracy_m": round(float(accuracy_m), 1)
-        if accuracy_m is not None and math.isfinite(accuracy_m) and accuracy_m >= 0
-        else None,
-        "locality": (locality or "").strip()[:120] or None,
-        "neighbourhood": (neighbourhood or "").strip()[:120] or None,
-        "subdistrict": (subdistrict or "").strip()[:120] or None,
-        "city": (city or "").strip()[:120],
-        "district": _strip_district_suffix(district)[:120] or None,
-        "state": (state or "").strip()[:100] or None,
-        "country": (country or "").strip()[:100] or None,
-        "country_code": (country_code or "").strip().upper()[:8] or None,
-        "postal_code": (postal_code or "").strip()[:24] or None,
-        "timezone": (timezone_name or "").strip()[:80] or None,
-        "source": clean_source if status != "LOCATION_UNAVAILABLE" else "unavailable",
-        "status": status,
-        "accuracy_quality": quality["accuracy_quality"],
-        "geocoding_confidence": quality["geocoding_confidence"],
-        "confidence": quality["confidence"],
-        "timestamp": ts,
+        "timezone": clean_tz,
+        "accuracy_radius_km": clean_radius,
+        "source": effective_source,
+        "confidence": resolved_confidence,
+        "detected_at": detected_at or _utc_now_iso(),
     }
 
 
-def _safe_get_json(url: str, headers: dict[str, str] | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
-    """Perform bounded HTTPS-only JSON fetch with size cap and timeout."""
-    if not url.startswith("https://"):
-        raise ValueError("Only HTTPS location provider URLs are permitted.")
-    with httpx.Client(timeout=timeout) as client:
-        with client.stream("GET", url, headers=headers or {}) as resp:
-            if resp.status_code != 200:
-                return None
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_bytes():
-                total += len(chunk)
-                if total > MAX_RESPONSE_BYTES:
-                    logger.warning("Location provider payload exceeded %d bytes; truncating/aborting.", MAX_RESPONSE_BYTES)
-                    return None
-                chunks.append(chunk)
-            import json
-            return json.loads(b"".join(chunks).decode("utf-8"))
+def _extract_geolite2_fields(record: Any, *, is_expired: bool) -> dict[str, Any]:
+    """Map typed geoip2 City record to canonical fields without inventing missing data."""
+    country_name = str(record.country.name or "").strip() or None
+    country_code = str(record.country.iso_code or "").strip() or None
+    city_name = str(record.city.name or "").strip() or None
 
+    subdivs = list(record.subdivisions or [])
+    state_or_region = str(subdivs[0].name or "").strip() or None if len(subdivs) >= 1 else None
+    district: str | None = None
+    if len(subdivs) >= 2:
+        cand = str(subdivs[-1].name or "").strip()
+        if cand and cand.lower() not in {
+            (state_or_region or "").lower(),
+            (city_name or "").lower(),
+        }:
+            district = cand
 
-def resolve_location_from_providers(
-    bdc_data: dict[str, Any] | None,
-    nominatim_data: dict[str, Any] | None,
-    lat: float,
-    lon: float,
-    accuracy_m: float | None = None,
-    source: str = "gps",
-) -> dict[str, Any]:
-    """
-    Reconcile BigDataCloud and optional Nominatim administrative hierarchies into
-    accurate, separate geographic fields without blindly overwriting subdistricts.
-    """
-    bdc = bdc_data if isinstance(bdc_data, dict) else {}
-    nom_addr = (nominatim_data or {}).get("address") if isinstance(nominatim_data, dict) else {}
-    if not isinstance(nom_addr, dict):
-        nom_addr = {}
-
-    admin_items = [
-        item
-        for item in ((bdc.get("localityInfo") or {}).get("administrative") or [])
-        if isinstance(item, dict)
-    ]
-
-    district_raw = ""
-    for item in admin_items:
-        if item.get("adminLevel") == 5 or "district" in str(item.get("description", "")).lower():
-            district_raw = str(item.get("name") or "").strip()
-            if district_raw:
-                break
-    nom_district = str(nom_addr.get("state_district") or nom_addr.get("district") or "").strip()
-    district = _strip_district_suffix(district_raw or nom_district) or None
-
-    raw_bdc_city = str(bdc.get("city") or "").strip()
-    raw_bdc_locality = str(bdc.get("locality") or "").strip()
-
-    nom_city = str(nom_addr.get("city") or "").strip()
-    nom_town = str(nom_addr.get("town") or "").strip()
-    nom_village = str(nom_addr.get("village") or "").strip()
-    nom_suburb = str(nom_addr.get("suburb") or nom_addr.get("city_district") or "").strip()
-    nom_neighbourhood = str(nom_addr.get("neighbourhood") or nom_addr.get("quarter") or "").strip()
-    nom_county = str(nom_addr.get("county") or "").strip()
-
-    city_admins = [
-        item for item in admin_items if str(item.get("name") or "").strip().lower() == raw_bdc_city.lower()
-    ]
-    is_bdc_genuine_settlement = bool(raw_bdc_city) and any(
-        _GENUINE_SETTLEMENT_DESC_RE.search(str(item.get("description") or ""))
-        and not _SUBDISTRICT_DESC_RE.search(str(item.get("description") or ""))
-        for item in city_admins
-    )
-    is_bdc_subdistrict = bool(raw_bdc_city) and not is_bdc_genuine_settlement and (
-        bool(_SUBDISTRICT_DESC_RE.search(raw_bdc_city))
-        or any(_SUBDISTRICT_DESC_RE.search(str(item.get("description") or "")) for item in city_admins)
-    )
-
-    subdistrict = (
-        nom_county
-        or (raw_bdc_city if is_bdc_subdistrict else "")
-        or next(
-            (
-                str(item.get("name") or "").strip()
-                for item in admin_items
-                if item.get("adminLevel") == 6 and _SUBDISTRICT_DESC_RE.search(str(item.get("description") or ""))
-            ),
-            "",
-        )
-        or None
-    )
-    neighbourhood = nom_neighbourhood or nom_suburb or None
-    locality = nom_village or nom_suburb or raw_bdc_locality or (raw_bdc_city if is_bdc_subdistrict else None) or None
-
-    is_coarse_gps = accuracy_m is None or (
-        math.isfinite(accuracy_m) and accuracy_m > COARSE_GPS_ACCURACY_M
-    )
-
-    resolved_city = ""
-    geocoding_confidence = "medium"
-
-    if nom_city or nom_town:
-        resolved_city = nom_city or nom_town
-        geocoding_confidence = "high"
-    elif raw_bdc_city and not is_bdc_subdistrict:
-        # Handle metro border wards where BDC sets city to adjacent taluka seat
-        # while locality itself explicitly identifies the metro city/district.
-        has_level6_subdistrict = any(
-            item.get("adminLevel") == 6 and _SUBDISTRICT_DESC_RE.search(str(item.get("description") or ""))
-            for item in admin_items
-        )
-        if (
-            district
-            and raw_bdc_locality
-            and raw_bdc_locality.lower() == district.lower()
-            and raw_bdc_city.lower() != district.lower()
-            and has_level6_subdistrict
-        ):
-            resolved_city = district
-            geocoding_confidence = "medium"
-        else:
-            resolved_city = _strip_district_suffix(raw_bdc_city) or raw_bdc_city
-            if nom_city and nom_city.lower() != resolved_city.lower():
-                geocoding_confidence = "medium"
-            else:
-                geocoding_confidence = "high" if is_bdc_genuine_settlement or bool(raw_bdc_city) else "medium"
-    elif district and raw_bdc_locality and raw_bdc_locality.lower() == district.lower():
-        resolved_city = district
-        geocoding_confidence = "medium"
-    elif is_bdc_subdistrict and district and is_coarse_gps:
-        # Coarse/low-accuracy GPS landing inside a subdistrict without independent town status:
-        # resolve metro district context as display city while preserving `locality` and `subdistrict`.
-        resolved_city = district
-        geocoding_confidence = "low"
-    else:
-        # Accurate GPS inside a village/taluka outside city boundaries: preserve actual place name.
-        resolved_city = (
-            nom_village
-            or _strip_district_suffix(raw_bdc_city)
-            or raw_bdc_locality
-            or district
-            or str(bdc.get("principalSubdivision") or nom_addr.get("state") or "").strip()
-        )
-        geocoding_confidence = "medium" if resolved_city else "low"
+    loc = record.location
+    lat = loc.latitude if loc is not None else None
+    lon = loc.longitude if loc is not None else None
+    tz = str(loc.time_zone or "").strip() or None if loc is not None else None
+    rad = loc.accuracy_radius if loc is not None else None
 
     return build_location_record(
+        country=country_name,
+        country_code=country_code,
+        state_or_region=state_or_region,
+        district=district,
+        city=city_name,
         latitude=lat,
         longitude=lon,
-        accuracy_m=accuracy_m,
-        locality=locality,
-        neighbourhood=neighbourhood,
-        subdistrict=subdistrict,
-        city=resolved_city,
-        district=district,
-        state=str(bdc.get("principalSubdivision") or nom_addr.get("state") or "").strip() or None,
-        country=str(bdc.get("countryName") or nom_addr.get("country") or "").strip() or None,
-        country_code=str(bdc.get("countryCode") or nom_addr.get("country_code") or "").strip() or None,
-        postal_code=str(bdc.get("postcode") or nom_addr.get("postcode") or "").strip() or None,
-        source=source,
-        geocoding_confidence=geocoding_confidence,
+        timezone=tz,
+        accuracy_radius_km=rad,
+        source="ip_geolocation",
+        is_database_expired=is_expired,
     )
 
 
-def reverse_geocode_coords(
-    lat: float,
-    lon: float,
-    accuracy_m: float | None = None,
-    use_nominatim_tiebreaker: bool = True,
-) -> dict[str, Any] | None:
+class GeoIPDatabaseManager:
     """
-    Resolve coordinates to structured geographic fields via HTTPS-only providers
-    with rounded-coordinate TTL caching and Nominatim rate compliance.
+    Thread-safe local MaxMind GeoLite2-City database reader with:
+    - Automatic file-change detection & zero-downtime hot reload
+    - Expiration monitoring against build_epoch
+    - Ephemeral HMAC-SHA256 privacy-preserving bounded TTL caching
     """
-    global _last_nominatim_call_monotonic
-    if lat is None or lon is None or not _is_valid_coords(lat, lon):
-        return None
 
-    cache_key = (round(float(lat), 3), round(float(lon), 3))
-    now_mono = time.monotonic()
-    cached = _reverse_geocode_cache.get(cache_key)
-    if cached and (now_mono - cached[0]) < REVERSE_CACHE_TTL_S:
-        # Recompute accuracy quality & timestamp for the caller's exact GPS accuracy
-        rec = dict(cached[1])
-        return build_location_record(
-            latitude=float(lat),
-            longitude=float(lon),
-            accuracy_m=accuracy_m,
-            locality=rec.get("locality"),
-            neighbourhood=rec.get("neighbourhood"),
-            subdistrict=rec.get("subdistrict"),
-            city=rec.get("city", ""),
-            district=rec.get("district"),
-            state=rec.get("state"),
-            country=rec.get("country"),
-            country_code=rec.get("country_code"),
-            postal_code=rec.get("postal_code"),
-            source="gps",
-            geocoding_confidence=rec.get("geocoding_confidence", "medium"),
-        )
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        max_age_days: int | None = None,
+        cache_ttl_s: float | None = None,
+        reject_expired: bool | None = None,
+    ) -> None:
+        self._explicit_db_path = Path(db_path) if db_path is not None else None
+        self._max_age_days = max_age_days
+        self._cache_ttl_s = cache_ttl_s
+        self._reject_expired = reject_expired
 
-    bdc_data: dict[str, Any] | None = None
-    try:
-        bdc_url = (
-            f"https://api.bigdatacloud.net/data/reverse-geocode-client"
-            f"?latitude={lat}&longitude={lon}&localityLanguage=en"
-        )
-        bdc_data = _safe_get_json(bdc_url, timeout=4.0)
-    except Exception as e:
-        logger.warning("BigDataCloud reverse geocoding failed: %s", str(e))
+        self._lock = threading.RLock()
+        self._reader: geoip2.database.Reader | None = None
+        self._opened_path: Path | None = None
+        self._file_sig: tuple[int, int] | None = None
+        self._generation = 0
+        self._last_warned_missing_path: str | None = None
+        self._last_warned_expired_gen = -1
+        # Cache keyed by (generation, hmac_digest) -> (monotonic_ts, canonical_record)
+        self._cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
 
-    nom_data: dict[str, Any] | None = None
-    prelim = resolve_location_from_providers(bdc_data, None, float(lat), float(lon), accuracy_m, "gps")
-    needs_tiebreaker = (
-        use_nominatim_tiebreaker
-        and (not bdc_data or not prelim["city"] or prelim["geocoding_confidence"] == "low")
-        and (now_mono - _last_nominatim_call_monotonic) >= 1.05
-    )
-    if needs_tiebreaker:
+    def _resolve_config(self) -> tuple[Path, int, float, bool]:
+        if self._explicit_db_path is not None:
+            path = self._explicit_db_path
+        else:
+            env_path = os.getenv("GEOLITE2_DB_PATH", "").strip()
+            path = Path(env_path or default_geolite2_db_path())
+
+        if self._max_age_days is not None:
+            max_age = self._max_age_days
+        else:
+            try:
+                max_age = max(1, int(os.getenv("GEOLITE2_MAX_AGE_DAYS", str(DEFAULT_MAX_DB_AGE_DAYS))))
+            except ValueError:
+                max_age = DEFAULT_MAX_DB_AGE_DAYS
+
+        if self._cache_ttl_s is not None:
+            ttl_s = self._cache_ttl_s
+        else:
+            try:
+                ttl_s = max(0.0, float(os.getenv("GEOLITE2_CACHE_TTL_S", str(int(DEFAULT_CACHE_TTL_S)))))
+            except ValueError:
+                ttl_s = DEFAULT_CACHE_TTL_S
+
+        if self._reject_expired is not None:
+            reject_exp = self._reject_expired
+        else:
+            reject_exp = os.getenv("GEOLITE2_REJECT_EXPIRED", "false").strip().lower() in (
+                "true",
+                "1",
+                "yes",
+            )
+        return path, max_age, ttl_s, reject_exp
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._reader is not None:
+                try:
+                    self._reader.close()
+                except Exception:
+                    pass
+                self._reader = None
+            self._opened_path = None
+            self._file_sig = None
+            self._cache.clear()
+
+    def _swap_reader_locked(self, path: Path, sig: tuple[int, int]) -> bool:
         try:
-            _last_nominatim_call_monotonic = now_mono
-            nom_url = (
-                f"https://nominatim.openstreetmap.org/reverse"
-                f"?format=jsonv2&lat={lat}&lon={lon}&zoom=14&accept-language=en"
-            )
-            nom_data = _safe_get_json(
-                nom_url,
-                headers={"User-Agent": "Askio/2.0 (https://github.com/antalaraj/askio)"},
-                timeout=4.0,
-            )
-        except Exception as e:
-            logger.debug("Nominatim tiebreaker skipped due to error: %s", str(e))
+            new_reader = geoip2.database.Reader(str(path), mode=_READER_MODE)
+            _ = new_reader.metadata()
+        except Exception as exc:
+            logger.warning("Failed to load GeoLite2-City database '%s': %s", path.name, type(exc).__name__)
+            return False
 
-    if not bdc_data and not nom_data:
-        return None
+        old_reader = self._reader
+        self._reader = new_reader
+        self._opened_path = path
+        self._file_sig = sig
+        self._generation += 1
+        self._cache.clear()
+        self._last_warned_missing_path = None
+        if old_reader is not None:
+            try:
+                old_reader.close()
+            except Exception:
+                pass
+        return True
 
-    record = resolve_location_from_providers(bdc_data, nom_data, float(lat), float(lon), accuracy_m, "gps")
-    if len(_reverse_geocode_cache) >= 256:
-        _reverse_geocode_cache.clear()
-    _reverse_geocode_cache[cache_key] = (now_mono, record)
-    return record
+    def reload(self) -> bool:
+        """Open fresh reader for updated database file and swap atomically without dropping requests."""
+        with self._lock:
+            path, _, _, _ = self._resolve_config()
+            try:
+                st = path.stat()
+            except OSError:
+                return False
+            return self._swap_reader_locked(path, (st.st_mtime_ns, st.st_size))
 
-
-def get_ip_fallback_location(client_ip: str | None = None) -> dict[str, Any] | None:
-    """
-    HTTPS-only IP geolocation estimate, strictly labeled IP_ESTIMATED and low confidence.
-    Never called or represented as equivalent to GPS.
-    """
-    ip_key = (client_ip or "").strip()
-    is_local = (
-        not ip_key
-        or ip_key in ("127.0.0.1", "::1", "localhost", "unknown")
-        or ip_key.startswith(("10.", "192.168.", "172."))
-    )
-    lookup_key = "local" if is_local else ip_key
-
-    now_mono = time.monotonic()
-    cached = _ip_location_cache.get(lookup_key)
-    if cached and (now_mono - cached[0]) < IP_CACHE_TTL_S:
-        return dict(cached[1])
-
-    def _cache_ip(rec: dict[str, Any]) -> dict[str, Any]:
-        if len(_ip_location_cache) >= 256:
-            _ip_location_cache.clear()
-        _ip_location_cache[lookup_key] = (now_mono, rec)
-        return rec
-
-    try:
-        ipwho_url = "https://ipwho.is/" if is_local else f"https://ipwho.is/{quote_plus(ip_key)}"
-        data = _safe_get_json(ipwho_url, timeout=3.0)
-        if data and data.get("success") is True and _is_valid_coords(data.get("latitude"), data.get("longitude")):
-            city = str(data.get("city") or "").strip()
-            region = str(data.get("region") or "").strip() or None
-            rec = build_location_record(
-                latitude=float(data["latitude"]),
-                longitude=float(data["longitude"]),
-                locality=city or None,
-                city=city or (region or "") or str(data.get("country") or ""),
-                state=region,
-                country=str(data.get("country") or "").strip() or None,
-                country_code=str(data.get("country_code") or "").strip() or None,
-                postal_code=str(data.get("postal") or "").strip() or None,
-                timezone_name=str((data.get("timezone") or {}).get("id") or "").strip() or None,
-                source="ip",
-                geocoding_confidence="low",
-            )
-            logger.info("IP-based location estimate resolved via ipwho.is (%s)", rec["city"] or "unknown")
-            return _cache_ip(rec)
-    except Exception as e:
-        logger.debug("ipwho.is lookup failed: %s", str(e))
-
-    try:
-        ipapi_url = "https://ipapi.co/json/" if is_local else f"https://ipapi.co/{quote_plus(ip_key)}/json/"
-        data = _safe_get_json(
-            ipapi_url,
-            headers={"User-Agent": "Askio/2.0 (https://github.com/antalaraj/askio)"},
-            timeout=3.0,
-        )
-        if data and not data.get("error") and _is_valid_coords(data.get("latitude"), data.get("longitude")):
-            city = str(data.get("city") or "").strip()
-            region = str(data.get("region") or "").strip() or None
-            rec = build_location_record(
-                latitude=float(data["latitude"]),
-                longitude=float(data["longitude"]),
-                locality=city or None,
-                city=city or (region or "") or str(data.get("country_name") or ""),
-                state=region,
-                country=str(data.get("country_name") or "").strip() or None,
-                country_code=str(data.get("country_code") or "").strip() or None,
-                postal_code=str(data.get("postal") or "").strip() or None,
-                timezone_name=str(data.get("timezone") or "").strip() or None,
-                source="ip",
-                geocoding_confidence="low",
-            )
-            logger.info("IP-based location estimate resolved via ipapi.co (%s)", rec["city"] or "unknown")
-            return _cache_ip(rec)
-    except Exception as e:
-        logger.warning("HTTPS IP geolocation fallback unavailable: %s", str(e))
-
-    return None
-
-
-def search_city_locations(query: str, count: int = 5) -> list[dict[str, Any]]:
-    """Search cities via Open-Meteo Geocoding API (HTTPS, zero-cost, TTL cached)."""
-    cleaned = (query or "").strip()
-    if len(cleaned) < 2:
-        return []
-    safe_count = max(1, min(count, 8))
-    cache_key = (cleaned.lower(), safe_count)
-    now_mono = time.monotonic()
-    cached = _city_search_cache.get(cache_key)
-    if cached and (now_mono - cached[0]) < REVERSE_CACHE_TTL_S:
-        return [dict(item) for item in cached[1]]
-
-    geo_url = (
-        f"https://geocoding-api.open-meteo.com/v1/search"
-        f"?name={quote_plus(cleaned)}&count={safe_count}&language=en"
-    )
-    try:
-        data = _safe_get_json(geo_url, timeout=4.0)
-        results = (data or {}).get("results") or []
-        formatted: list[dict[str, Any]] = []
-        for item in results:
-            name = str(item.get("name") or "").strip()
-            admin1 = str(item.get("admin1") or "").strip()
-            admin2 = _strip_district_suffix(str(item.get("admin2") or "").strip())
-            country = str(item.get("country") or "").strip()
-            if not name or not _is_valid_coords(item.get("latitude"), item.get("longitude")):
-                continue
-            parts = [p for p in (name, admin1, country) if p]
-            formatted.append(
-                {
-                    "name": name,
-                    "city": name,
-                    "district": admin2 or None,
-                    "state": admin1 or None,
-                    "admin1": admin1,
-                    "country": country or None,
-                    "country_code": str(item.get("country_code") or "").strip().upper() or None,
-                    "timezone": str(item.get("timezone") or "").strip() or None,
-                    "label": ", ".join(parts),
-                    "latitude": round(float(item["latitude"]), 6),
-                    "longitude": round(float(item["longitude"]), 6),
-                }
-            )
-        if len(_city_search_cache) >= 256:
-            _city_search_cache.clear()
-        _city_search_cache[cache_key] = (now_mono, formatted)
-        return formatted
-    except Exception as e:
-        logger.warning("City search failed for query '%s': %s", cleaned[:40], str(e))
-        return []
-
-
-def sanitize_client_location(raw_location: Any) -> dict[str, Any] | None:
-    """
-    Validate and normalize client-supplied location metadata so invalid or
-    unverified payloads are never trusted blindly.
-    """
-    if not isinstance(raw_location, dict):
-        return None
-    lat = raw_location.get("latitude")
-    lon = raw_location.get("longitude")
-    if lat is None or lon is None or not _is_valid_coords(lat, lon):
-        return None
-
-    raw_acc = raw_location.get("accuracy_m", raw_location.get("accuracy"))
-    accuracy_m: float | None = None
-    if raw_acc is not None:
+    def _ensure_reader(self) -> tuple[geoip2.database.Reader | None, bool, int, float, bool]:
+        path, max_age_days, ttl_s, reject_expired = self._resolve_config()
         try:
-            acc_val = float(raw_acc)
-            if math.isfinite(acc_val) and acc_val >= 0:
-                accuracy_m = acc_val
-        except (TypeError, ValueError):
-            accuracy_m = None
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            if self._last_warned_missing_path != str(path):
+                logger.info("GeoLite2-City database not found; IP geolocation will report unavailable.")
+                self._last_warned_missing_path = str(path)
+            if self._reader is not None:
+                try:
+                    self._reader.close()
+                except Exception:
+                    pass
+                self._reader = None
+                self._opened_path = None
+                self._file_sig = None
+                self._generation += 1
+                self._cache.clear()
+            return None, False, self._generation, ttl_s, reject_expired
 
-    raw_source = str(raw_location.get("source") or "gps").strip().lower()
-    if raw_source not in ("gps", "ip", "manual"):
-        raw_source = "gps"
+        if self._reader is None or self._opened_path != path or self._file_sig != sig:
+            if not self._swap_reader_locked(path, sig):
+                return self._reader, False, self._generation, ttl_s, reject_expired
 
-    raw_geo_conf = str(raw_location.get("geocoding_confidence") or "medium").strip().lower()
-    if raw_geo_conf not in ("high", "medium", "low"):
-        raw_geo_conf = "medium"
+        is_expired = False
+        if self._reader is not None:
+            meta = self._reader.metadata()
+            build_epoch = getattr(meta, "build_epoch", 0) or 0
+            if build_epoch > 0:
+                age_s = max(0.0, time.time() - float(build_epoch))
+                if age_s > (max_age_days * 86400.0):
+                    is_expired = True
+                    if self._last_warned_expired_gen != self._generation:
+                        logger.warning(
+                            "GeoLite2-City database is %d days old (threshold %d days).",
+                            int(age_s // 86400),
+                            max_age_days,
+                        )
+                        self._last_warned_expired_gen = self._generation
 
-    return build_location_record(
-        latitude=float(lat),
-        longitude=float(lon),
-        accuracy_m=accuracy_m,
-        locality=str(raw_location.get("locality") or "").strip() or None,
-        neighbourhood=str(raw_location.get("neighbourhood") or "").strip() or None,
-        subdistrict=str(raw_location.get("subdistrict") or "").strip() or None,
-        city=str(raw_location.get("city") or "").strip(),
-        district=str(raw_location.get("district") or "").strip() or None,
-        state=str(raw_location.get("state") or "").strip() or None,
-        country=str(raw_location.get("country") or "").strip() or None,
-        country_code=str(raw_location.get("country_code") or "").strip() or None,
-        postal_code=str(raw_location.get("postal_code") or "").strip() or None,
-        timezone_name=str(raw_location.get("timezone") or "").strip() or None,
-        source=raw_source,
-        geocoding_confidence=raw_geo_conf,
-        timestamp=str(raw_location.get("timestamp") or "").strip() or None,
-    )
+        return self._reader, is_expired, self._generation, ttl_s, reject_expired
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            reader, is_expired, gen, _, _ = self._ensure_reader()
+            build_epoch = getattr(reader.metadata(), "build_epoch", None) if reader is not None else None
+            return {
+                "available": reader is not None,
+                "generation": gen,
+                "build_epoch": build_epoch,
+                "is_expired": is_expired,
+                "cache_entries": len(self._cache),
+            }
+
+    def lookup_ip(self, raw_ip: str | None) -> dict[str, Any]:
+        """Resolve a validated public IPv4/IPv6 address using the local GeoLite2-City database."""
+        normalized_ip = normalize_public_ip(raw_ip)
+        if not normalized_ip:
+            return build_location_record(source="unavailable")
+
+        with self._lock:
+            reader, is_expired, gen, ttl_s, reject_expired = self._ensure_reader()
+            if reader is None or (is_expired and reject_expired):
+                return build_location_record(source="unavailable")
+
+            digest = hash_ip_cache_key(normalized_ip)
+            cache_key = (gen, digest)
+            now_mono = time.monotonic()
+
+            if ttl_s > 0:
+                cached = self._cache.get(cache_key)
+                if cached and (now_mono - cached[0]) < ttl_s:
+                    return dict(cached[1])
+
+            try:
+                city_record = reader.city(normalized_ip)
+                result = _extract_geolite2_fields(city_record, is_expired=is_expired)
+            except geoip2.errors.AddressNotFoundError:
+                result = build_location_record(source="unavailable")
+            except (ValueError, OSError, maxminddb.InvalidDatabaseError) as exc:
+                logger.warning("GeoLite2 lookup error: %s", type(exc).__name__)
+                result = build_location_record(source="unavailable")
+
+            if ttl_s > 0:
+                if len(self._cache) >= MAX_IP_CACHE_ENTRIES:
+                    expired_keys = [
+                        k for k, (ts, _) in self._cache.items() if (now_mono - ts) >= ttl_s or k[0] != gen
+                    ]
+                    for k in expired_keys:
+                        self._cache.pop(k, None)
+                    if len(self._cache) >= MAX_IP_CACHE_ENTRIES:
+                        self._cache.clear()
+                self._cache[cache_key] = (now_mono, result)
+
+            return dict(result)
+
+
+_DEFAULT_MANAGER_LOCK = threading.Lock()
+_DEFAULT_MANAGER: GeoIPDatabaseManager | None = None
+
+
+def get_geoip_manager() -> GeoIPDatabaseManager:
+    global _DEFAULT_MANAGER
+    with _DEFAULT_MANAGER_LOCK:
+        if _DEFAULT_MANAGER is None:
+            settings = load_settings()
+            _DEFAULT_MANAGER = GeoIPDatabaseManager(
+                max_age_days=settings.geolite2_max_age_days,
+                cache_ttl_s=float(settings.geolite2_cache_ttl_s),
+                reject_expired=settings.geolite2_reject_expired,
+            )
+        return _DEFAULT_MANAGER
+
+
+def reset_geoip_manager_for_tests() -> None:
+    global _DEFAULT_MANAGER
+    with _DEFAULT_MANAGER_LOCK:
+        if _DEFAULT_MANAGER is not None:
+            _DEFAULT_MANAGER.close()
+            _DEFAULT_MANAGER = None
+
+
+def lookup_ip_location(
+    client_ip: str | None = None,
+    *,
+    manager: GeoIPDatabaseManager | None = None,
+) -> dict[str, Any]:
+    """Perform privacy-safe local GeoLite2 lookup for an IPv4 or IPv6 address."""
+    mgr = manager or get_geoip_manager()
+    return mgr.lookup_ip(client_ip)
+
+
+def resolve_request_location(
+    flask_request: Request,
+    *,
+    manager: GeoIPDatabaseManager | None = None,
+) -> dict[str, Any]:
+    """Extract trusted client IP from request and resolve canonical approximate location."""
+    trusted_ip = extract_trusted_client_ip(flask_request)
+    return lookup_ip_location(trusted_ip, manager=manager)

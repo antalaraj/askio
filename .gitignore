@@ -36,10 +36,14 @@ wheels/
 .env.production.local
 .neon
 
-# Local SQLite databases & pytest/mypy/ruff caches
+# Local SQLite databases, GeoIP binaries & pytest/mypy/ruff caches
 *.db
 *.sqlite
 *.sqlite3
+*.mmdb
+*.mmdb.*
+GeoLite2-*.tar.gz
+geoip-db/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

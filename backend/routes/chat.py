@@ -1,5 +1,6 @@
 import json
 import logging
+from typing import Any
 
 from flask import Blueprint, Response, current_app, g, jsonify, request, stream_with_context
 
@@ -15,17 +16,39 @@ from db.repositories import (
 from db.session import session_scope
 from security.auth import require_csrf_if_authenticated
 from services.groq_service import generate_chat_response, stream_chat_events
-from services.location_service import sanitize_client_location
+from services.location_service import extract_rate_limit_key, resolve_request_location
 
 logger = logging.getLogger("Askio.chat")
 chat_bp = Blueprint("chat", __name__)
 
 
 def get_client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "unknown"
+    """Return normalized peer IP for rate-limiting cleanly via ProxyFix/remote_addr."""
+    return extract_rate_limit_key(request)
+
+
+def _build_trusted_client_info(raw_client_info: Any) -> dict[str, Any]:
+    """Build sanitized client context using strictly server-derived IP location."""
+    info = dict(raw_client_info) if isinstance(raw_client_info, dict) else {}
+    info.pop("ip", None)
+    info.pop("client_ip", None)
+    info.pop("location", None)
+
+    location = getattr(g, "location_context", None)
+    if not isinstance(location, dict):
+        location = resolve_request_location(request, manager=current_app.extensions.get("geoip_manager"))
+
+    tz = location.get("timezone") or (str(info.get("timezone") or "").strip()[:80] or None)
+    result: dict[str, Any] = {
+        "location": location,
+    }
+    if info.get("local_time"):
+        result["local_time"] = str(info["local_time"])[:100]
+    if tz:
+        result["timezone"] = tz
+    if info.get("language"):
+        result["language"] = str(info["language"])[:32]
+    return result
 
 
 def enforce_rate_limit(client_ip: str) -> None:
@@ -69,14 +92,7 @@ def chat():
                 if not get_conversation_for_user(db, current_user.id, str(conv_id)):
                     raise NotFoundError("Conversation not found.")
 
-        client_info = data.get("client_info", {})
-        if not isinstance(client_info, dict):
-            client_info = {}
-        client_info = {
-            **client_info,
-            "location": sanitize_client_location(client_info.get("location")),
-            "client_ip": client_ip,
-        }
+        client_info = _build_trusted_client_info(data.get("client_info"))
 
         document_context = data.get("document_context")
         if document_context is not None and not isinstance(document_context, dict):
@@ -197,14 +213,7 @@ def chat_stream():
             if not get_conversation_for_user(db, current_user_id, str(conv_id)):
                 raise NotFoundError("Conversation not found.")
 
-    client_info = data.get("client_info", {})
-    if not isinstance(client_info, dict):
-        client_info = {}
-    client_info = {
-        **client_info,
-        "location": sanitize_client_location(client_info.get("location")),
-        "client_ip": client_ip,
-    }
+    client_info = _build_trusted_client_info(data.get("client_info"))
 
     document_context = data.get("document_context")
     if document_context is not None and not isinstance(document_context, dict):

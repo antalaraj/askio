@@ -1,25 +1,27 @@
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from ai.groq.model_registry import list_public_model_catalog
 from ai.groq.usage_tracker import GLOBAL_USAGE_TRACKER
 from core.config import load_settings
-from core.errors import RateLimitExceededError, ValidationError
+from core.errors import RateLimitExceededError
 from services.code_executor_service import is_python_execution_enabled
 from services.location_service import (
-    build_location_record,
-    get_ip_fallback_location,
-    reverse_geocode_coords,
-    search_city_locations,
+    extract_rate_limit_key,
+    resolve_request_location,
 )
 
 health_bp = Blueprint("health", __name__)
 
 
 def _client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "unknown"
+    return extract_rate_limit_key(request)
+
+
+def _current_location() -> dict:
+    ctx = getattr(g, "location_context", None)
+    if isinstance(ctx, dict):
+        return ctx
+    return resolve_request_location(request, manager=current_app.extensions.get("geoip_manager"))
 
 
 def _apply_rate_limit() -> None:
@@ -57,6 +59,7 @@ def health_check():
             "tools_enabled": tools_enabled,
             "env": current_app.config.get("ASKIO_ENV", settings.flask_env),
             "metrics": GLOBAL_USAGE_TRACKER.snapshot(),
+            "location": _current_location(),
         }
     ), 200
 
@@ -74,41 +77,12 @@ def list_models():
     ), 200
 
 
-@health_bp.route("/api/location/search", methods=["GET"])
-def search_locations():
-    """Search matching cities for accurate manual location selection."""
-    _apply_rate_limit()
-    query = (request.args.get("q") or "").strip()[:100]
-    if len(query) < 2:
-        raise ValidationError("Query parameter 'q' must be at least 2 characters.")
-    results = search_city_locations(query, count=5)
-    return jsonify({"results": results}), 200
-
-
+@health_bp.route("/api/location/current", methods=["GET"])
 @health_bp.route("/api/location/resolve", methods=["GET"])
 def resolve_location():
-    """Resolve coordinates (if provided) or HTTPS client IP to structured location metadata."""
+    """
+    Resolve automatic approximate location strictly from the trusted incoming request IP.
+    Never honors user-supplied IP or arbitrary coordinate override parameters.
+    """
     _apply_rate_limit()
-    raw_lat = request.args.get("lat")
-    raw_lon = request.args.get("lon")
-    raw_acc = request.args.get("accuracy_m", request.args.get("accuracy"))
-    if raw_lat is not None and raw_lon is not None:
-        try:
-            lat = float(raw_lat)
-            lon = float(raw_lon)
-            acc = float(raw_acc) if raw_acc is not None else None
-        except ValueError as exc:
-            raise ValidationError("Invalid 'lat', 'lon', or 'accuracy' query parameters.") from exc
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            raise ValidationError("Latitude/longitude values are out of range.")
-        resolved = reverse_geocode_coords(lat, lon, accuracy_m=acc)
-        if resolved and resolved.get("city"):
-            return jsonify(resolved), 200
-        if resolved is None:
-            # Coordinates failed reverse geocoding; fall back only if not valid coords
-            pass
-
-    ip_loc = get_ip_fallback_location(_client_ip())
-    if ip_loc:
-        return jsonify(ip_loc), 200
-    return jsonify(build_location_record(source="unavailable")), 200
+    return jsonify(_current_location()), 200

@@ -7,8 +7,9 @@ import uuid
 from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from core.config import load_settings
+from core.config import MAX_TRUSTED_PROXIES, load_settings
 from core.errors import AskioError
 from core.logging_config import configure_logging
 from core.rate_limiter import SlidingWindowRateLimiter
@@ -19,6 +20,8 @@ from routes.conversations import conversations_bp
 from routes.documents import documents_bp
 from routes.health import health_bp
 from security.auth import load_current_auth_context
+from services.geoip_updater import trigger_background_geolite2_ensure
+from services.location_service import resolve_request_location
 
 load_dotenv()
 configure_logging()
@@ -41,6 +44,27 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     if test_config:
         flask_app.config.update(test_config)
+
+    proxy_raw = flask_app.config.get("TRUSTED_PROXY_COUNT", settings.trusted_proxy_count)
+    try:
+        proxy_hops = int(proxy_raw)
+    except (TypeError, ValueError):
+        proxy_hops = 0
+    if 0 < proxy_hops <= MAX_TRUSTED_PROXIES:
+        flask_app.wsgi_app = ProxyFix(  # type: ignore[method-assign]
+            flask_app.wsgi_app,
+            x_for=proxy_hops,
+            x_proto=proxy_hops,
+            x_host=proxy_hops,
+            x_port=proxy_hops,
+            x_prefix=proxy_hops,
+        )
+
+    if flask_app.config.get("GEOIP_MANAGER") is not None:
+        flask_app.extensions["geoip_manager"] = flask_app.config["GEOIP_MANAGER"]
+
+    if not flask_app.config.get("TESTING") and not flask_app.config.get("DISABLE_GEOIP_AUTO_UPDATE"):
+        trigger_background_geolite2_ensure(manager=flask_app.extensions.get("geoip_manager"))
 
     limiter = SlidingWindowRateLimiter(
         window_seconds=settings.rate_limit_window_s,
@@ -83,6 +107,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             g.request_id = uuid.uuid4().hex[:16]
         g.request_started_at = time.perf_counter()
         load_current_auth_context()
+        if request.path.startswith("/api/"):
+            g.location_context = resolve_request_location(
+                request,
+                manager=flask_app.extensions.get("geoip_manager"),
+            )
 
     @flask_app.after_request
     def add_security_headers(response):

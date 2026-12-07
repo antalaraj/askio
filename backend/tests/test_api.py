@@ -164,78 +164,60 @@ class AskioApiTestCase(unittest.TestCase):
         self.assertIn("42%", res_json.get("text", ""))
 
     def test_location_endpoints(self):
-        """Test /api/location/search and /api/location/resolve endpoints."""
-        bad_search = self.client.get('/api/location/search?q=a')
-        self.assertEqual(bad_search.status_code, 400)
+        """Test /api/location/resolve and /api/location/current resolve server-side IP safely."""
+        ok_resolve = self.client.get('/api/location/resolve?ip=8.8.8.8')
+        self.assertEqual(ok_resolve.status_code, 200)
+        body = ok_resolve.get_json()
+        # Local test client loopback IP returns canonical unavailable without honoring spoofed ?ip=
+        self.assertEqual(body["source"], "unavailable")
+        self.assertIsNone(body["city"])
 
-        with patch(
-            'routes.health.search_city_locations',
-            return_value=[{"name": "Ahmedabad", "city": "Ahmedabad", "district": "Ahmedabad", "state": "Gujarat", "country": "India", "label": "Ahmedabad, Gujarat, India", "latitude": 23.0258, "longitude": 72.5873}],
-        ):
-            ok_search = self.client.get('/api/location/search?q=Ahmedabad')
-            self.assertEqual(ok_search.status_code, 200)
-            self.assertEqual(ok_search.get_json()["results"][0]["name"], "Ahmedabad")
+        ok_current = self.client.get('/api/location/current')
+        self.assertEqual(ok_current.status_code, 200)
+        self.assertIn("detected_at", ok_current.get_json())
 
-        bad_coords = self.client.get('/api/location/resolve?lat=999&lon=72')
-        self.assertEqual(bad_coords.status_code, 400)
-
-        with patch(
-            'routes.health.reverse_geocode_coords',
-            return_value={
-                "latitude": 22.96,
-                "longitude": 72.67,
-                "accuracy_m": 15000.0,
-                "locality": "Daskroi",
-                "city": "Ahmedabad",
-                "district": "Ahmedabad",
-                "state": "Gujarat",
-                "country": "India",
-                "source": "gps",
-                "status": "AUTO_DETECTED",
-            },
-        ):
-            ok_resolve = self.client.get('/api/location/resolve?lat=22.96&lon=72.67&accuracy_m=15000')
-            self.assertEqual(ok_resolve.status_code, 200)
-            body = ok_resolve.get_json()
-            self.assertEqual(body["city"], "Ahmedabad")
-            self.assertEqual(body["locality"], "Daskroi")
-            self.assertEqual(body["district"], "Ahmedabad")
-            self.assertEqual(body["source"], "gps")
-
-    def test_weather_uses_actual_coordinates_when_display_city_normalized(self):
-        """Ensure weather tool fetches forecast for actual coordinates even when city label matches normalized city."""
+    def test_weather_uses_ip_location_and_user_query_override(self):
+        """Ensure weather tool uses IP-derived approximate location and lets explicit city override."""
         from ai.groq.tool_orchestrator import execute_tool_safely
 
+        ip_loc = {
+            "country": "India",
+            "country_code": "IN",
+            "state_or_region": "Gujarat",
+            "district": None,
+            "city": "Ahmedabad",
+            "latitude": 23.0258,
+            "longitude": 72.5873,
+            "timezone": "Asia/Kolkata",
+            "accuracy_radius_km": 20.0,
+            "source": "ip_geolocation",
+            "confidence": "medium",
+            "detected_at": "2026-12-07T07:30:00Z",
+        }
+
         with (
-            patch('ai.groq.tool_orchestrator.get_weather_by_coords', return_value="LIVE_COORDS_OK") as mock_coords,
-            patch('ai.groq.tool_orchestrator.get_weather_by_city', return_value="CITY_CENTER") as mock_city,
+            patch('services.weather_service.get_weather_by_coords', return_value="IP_COORDS_OK") as mock_coords,
+            patch('ai.groq.tool_orchestrator.get_weather_by_city', return_value="CITY_QUERY_OK") as mock_city,
         ):
             out = execute_tool_safely(
                 "get_weather",
                 {"location": "Ahmedabad"},
-                client_info={
-                    "location": {
-                        "latitude": 22.9612,
-                        "longitude": 72.6745,
-                        "locality": "Daskroi",
-                        "city": "Ahmedabad",
-                        "district": "Ahmedabad",
-                        "state": "Gujarat",
-                        "country": "India",
-                        "accuracy_m": 12000,
-                        "source": "gps",
-                    }
-                },
+                client_info={"location": ip_loc},
                 collected_sources=[],
             )
-            self.assertEqual(out, "LIVE_COORDS_OK")
-            mock_coords.assert_called_once_with(
-                22.9612,
-                72.6745,
-                "Ahmedabad, Gujarat",
-                source_note="approximate browser geolocation (~12.0 km uncertainty radius)",
-            )
+            self.assertEqual(out, "IP_COORDS_OK")
+            mock_coords.assert_called_once()
+            self.assertIn("approximate ip geolocation", mock_coords.call_args.kwargs["source_note"].lower())
             mock_city.assert_not_called()
+
+            out_override = execute_tool_safely(
+                "get_weather",
+                {"location": "London"},
+                client_info={"location": ip_loc},
+                collected_sources=[],
+            )
+            self.assertEqual(out_override, "CITY_QUERY_OK")
+            mock_city.assert_called_once()
 
 if __name__ == '__main__':
     unittest.main()
