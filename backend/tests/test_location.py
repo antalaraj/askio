@@ -1064,3 +1064,73 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
             assert sensitive not in caplog.text
     finally:
         mgr.close()
+
+
+def test_multitier_city_fallback_and_caching_for_country_only_geolite2(tmp_path, caplog):
+    """
+    Verify multi-tier fallback:
+    - When primary GeoLite2-City returns country-only (India, city=None, 1000 km),
+      free HTTPS fallback (ipwho.is -> ipapi.co) upgrades to city + region.
+    - When primary GeoLite2-City already has verified city, zero external calls occur.
+    - Result is cached via HMAC digest so subsequent requests make zero HTTP calls.
+    - Raw IPs are never logged during fallback.
+    """
+    db_file = _write_test_mmdb(
+        tmp_path / "GeoLite2-City.mmdb",
+        [
+            *_standard_indian_entries(),
+            (
+                "106.51.0.0/16",
+                {
+                    "country": {"iso_code": "IN", "names": {"en": "India"}},
+                    "location": {"latitude": 21.9974, "longitude": 79.0011, "accuracy_radius": 1000},
+                },
+            ),
+        ],
+    )
+    mgr = GeoIPDatabaseManager(db_file, cache_ttl_s=900.0)
+    calls = []
+
+    def _fake_get(url, **_kwargs):
+        calls.append(url)
+        if "ipwho.is" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "success": True,
+                    "city": "Bengaluru",
+                    "region": "Karnataka",
+                    "country": "India",
+                    "country_code": "IN",
+                    "latitude": 12.9716,
+                    "longitude": 77.5946,
+                    "timezone": {"id": "Asia/Kolkata"},
+                },
+            )
+        return MagicMock(status_code=500, json=lambda: {})
+
+    try:
+        with patch("services.location_service.httpx.get", side_effect=_fake_get), caplog.at_level("INFO"):
+            # 1. Verified city in GeoLite2 (Jio 49.36.10.25) -> zero external fallback calls
+            rec_jio, _ = mgr.lookup_ip_with_diagnostics("49.36.10.25", allow_external_fallback=True)
+            assert rec_jio["city"] == "Ahmedabad"
+            assert len(calls) == 0
+
+            # 2. Country-only CGNAT/ISP block (106.51.10.5) -> upgrades via free fallback & caches
+            rec_act, diag_act = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+            assert rec_act["city"] == "Bengaluru"
+            assert rec_act["state_or_region"] == "Karnataka"
+            assert rec_act["country"] == "India"
+            assert rec_act["source"] == "ip_geolocation"
+            assert diag_act["lookup_outcome"] == "found"
+            assert len(calls) == 1
+
+            # 3. Cached repeat lookup -> zero additional external HTTP calls
+            rec_cached, _ = mgr.lookup_ip_with_diagnostics("106.51.10.5", allow_external_fallback=True)
+            assert rec_cached["city"] == "Bengaluru"
+            assert len(calls) == 1
+
+        assert "106.51.10.5" not in caplog.text
+        assert "49.36.10.25" not in caplog.text
+    finally:
+        mgr.close()

@@ -19,6 +19,7 @@ from typing import Any
 
 import geoip2.database
 import geoip2.errors
+import httpx
 import maxminddb
 from flask import Request
 
@@ -352,6 +353,8 @@ class GeoIPDatabaseManager:
         self._max_age_days = max_age_days
         self._cache_ttl_s = cache_ttl_s
         self._reject_expired = reject_expired
+        self._fallback_cooldown_until = 0.0
+        self._nominatim_next_allowed_at = 0.0
 
         self._lock = threading.RLock()
         self._reader: geoip2.database.Reader | None = None
@@ -525,7 +528,113 @@ class GeoIPDatabaseManager:
                 "last_lookup_outcome": self._last_lookup_outcome,
             }
 
-    def lookup_ip_with_diagnostics(self, raw_ip: str | None) -> tuple[dict[str, Any], dict[str, str]]:
+    def _reverse_geocode_area(self, lat: float, lon: float) -> dict[str, str | None] | None:
+        """
+        Free OpenStreetMap Nominatim reverse-geocode fallback strictly for valid non-centroid
+        coordinates when city is missing. Enforces >=1.1s spacing per OSMF 1 req/sec policy
+        and never logs coordinates.
+        """
+        now_mono = time.monotonic()
+        if now_mono < self._nominatim_next_allowed_at:
+            return None
+        self._nominatim_next_allowed_at = now_mono + 1.1
+        try:
+            resp = httpx.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"format": "jsonv2", "lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "zoom": "10"},
+                headers={"User-Agent": "Askio-AI-Assistant/1.0 (https://askio-ai.onrender.com)"},
+                timeout=2.5,
+            )
+            if resp.status_code != 200:
+                return None
+            addr = resp.json().get("address") or {}
+            city = addr.get("city") or addr.get("town") or addr.get("municipality") or addr.get("county")
+            state = addr.get("state")
+            country = addr.get("country")
+            cc = addr.get("country_code")
+            if not any((city, state, country)):
+                return None
+            return {
+                "city": str(city).strip() if city else None,
+                "state_or_region": str(state).strip() if state else None,
+                "country": str(country).strip() if country else None,
+                "country_code": str(cc).strip().upper() if cc else None,
+            }
+        except Exception:
+            return None
+
+    def _fetch_free_ip_fallback(self, normalized_ip: str) -> dict[str, Any] | None:
+        """
+        Zero-cost HTTPS fallback (ipwho.is -> ipapi.co) used ONLY when GeoLite2-City lacks
+        city-level resolution (e.g., Indian CGNAT/regional blocks). Never logs raw IPs.
+        """
+        now_mono = time.monotonic()
+        if now_mono < self._fallback_cooldown_until:
+            return None
+
+        providers = (
+            ("ipwho.is", f"https://ipwho.is/{normalized_ip}"),
+            ("ipapi.co", f"https://ipapi.co/{normalized_ip}/json/"),
+        )
+        for name, url in providers:
+            try:
+                resp = httpx.get(url, headers={"User-Agent": "Askio/1.0"}, timeout=2.5)
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if name == "ipwho.is" and not data.get("success", False):
+                    continue
+                city = (data.get("city") or "").strip() or None
+                region = (data.get("region") or "").strip() or None
+                country = (
+                    (data.get("country") if name == "ipwho.is" else data.get("country_name")) or ""
+                ).strip() or None
+                cc = (data.get("country_code") or "").strip().upper() or None
+                lat = data.get("latitude")
+                lon = data.get("longitude")
+                lat_val = float(lat) if isinstance(lat, int | float) and -90.0 <= float(lat) <= 90.0 else None
+                lon_val = float(lon) if isinstance(lon, int | float) and -180.0 <= float(lon) <= 180.0 else None
+                tz_raw = data.get("timezone")
+                tz_val = (
+                    (tz_raw.get("id") if isinstance(tz_raw, dict) else tz_raw) or ""
+                ).strip() or None
+
+                if not city and lat_val is not None and lon_val is not None and region:
+                    rev = self._reverse_geocode_area(lat_val, lon_val)
+                    if rev:
+                        city = city or rev["city"]
+                        region = region or rev["state_or_region"]
+                        country = country or rev["country"]
+                        cc = cc or rev["country_code"]
+
+                if any((city, region, country)):
+                    radius_km = 50.0 if (city and lat_val is not None and lon_val is not None) else 250.0
+                    logger.info("GeoIP fallback completed: provider=%s has_city=%s", name, bool(city))
+                    return build_location_record(
+                        country=country,
+                        country_code=cc,
+                        state_or_region=region,
+                        district=None,
+                        city=city,
+                        latitude=lat_val,
+                        longitude=lon_val,
+                        timezone=tz_val,
+                        accuracy_radius_km=radius_km if (lat_val is not None and lon_val is not None) else None,
+                        source="ip_geolocation",
+                    )
+            except Exception as exc:
+                logger.info("GeoIP fallback error: provider=%s type=%s", name, type(exc).__name__)
+                continue
+
+        self._fallback_cooldown_until = time.monotonic() + 60.0
+        return None
+
+    def lookup_ip_with_diagnostics(
+        self,
+        raw_ip: str | None,
+        *,
+        allow_external_fallback: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         """
         Resolve a validated public IPv4/IPv6 address and return `(record, safe_diagnostics)`.
         Never logs raw IP addresses or forwarded headers.
@@ -545,17 +654,6 @@ class GeoIPDatabaseManager:
 
         with self._lock:
             reader, is_expired, gen, ttl_s, reject_expired = self._ensure_reader()
-            if reader is None or (is_expired and reject_expired):
-                prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
-                self._last_client_ip_class = ip_class
-                self._last_lookup_outcome = "skipped_no_reader"
-                if prev_pair != (ip_class, "skipped_no_reader"):
-                    logger.info("GeoIP lookup skipped: client_ip_class=%s outcome=skipped_no_reader", ip_class)
-                return (
-                    build_location_record(source="unavailable"),
-                    {"client_ip_class": ip_class, "lookup_outcome": "skipped_no_reader"},
-                )
-
             digest = hash_ip_cache_key(normalized_ip)
             cache_key = (gen, digest)
             now_mono = time.monotonic()
@@ -568,17 +666,58 @@ class GeoIPDatabaseManager:
                     self._last_lookup_outcome = outcome
                     return dict(cached[1]), {"client_ip_class": ip_class, "lookup_outcome": outcome}
 
-            try:
-                city_record = reader.city(normalized_ip)
-                result = _extract_geolite2_fields(city_record, is_expired=is_expired)
-                outcome = "found" if result.get("source") == "ip_geolocation" else "not_found"
-            except geoip2.errors.AddressNotFoundError:
-                result = build_location_record(source="unavailable")
-                outcome = "not_found"
-            except (ValueError, OSError, maxminddb.InvalidDatabaseError) as exc:
-                logger.warning("GeoLite2 lookup error: %s", type(exc).__name__)
-                result = build_location_record(source="unavailable")
-                outcome = "lookup_error"
+            result: dict[str, Any]
+            if reader is None or (is_expired and reject_expired):
+                if allow_external_fallback:
+                    fb = self._fetch_free_ip_fallback(normalized_ip)
+                    if fb is not None:
+                        result = fb
+                        outcome = "found"
+                    else:
+                        result = build_location_record(source="unavailable")
+                        outcome = "skipped_no_reader"
+                else:
+                    prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
+                    self._last_client_ip_class = ip_class
+                    self._last_lookup_outcome = "skipped_no_reader"
+                    if prev_pair != (ip_class, "skipped_no_reader"):
+                        logger.info("GeoIP lookup skipped: client_ip_class=%s outcome=skipped_no_reader", ip_class)
+                    return (
+                        build_location_record(source="unavailable"),
+                        {"client_ip_class": ip_class, "lookup_outcome": "skipped_no_reader"},
+                    )
+            else:
+                try:
+                    city_record = reader.city(normalized_ip)
+                    result = _extract_geolite2_fields(city_record, is_expired=is_expired)
+                    outcome = "found" if result.get("source") == "ip_geolocation" else "not_found"
+                except geoip2.errors.AddressNotFoundError:
+                    result = build_location_record(source="unavailable")
+                    outcome = "not_found"
+                except (ValueError, OSError, maxminddb.InvalidDatabaseError) as exc:
+                    logger.warning("GeoLite2 lookup error: %s", type(exc).__name__)
+                    result = build_location_record(source="unavailable")
+                    outcome = "lookup_error"
+
+                # Trigger free HTTPS fallback only when primary GeoLite2 lacks city-level data
+                needs_fallback = (
+                    allow_external_fallback
+                    and outcome in ("found", "not_found")
+                    and not result.get("city")
+                    and (
+                        not result.get("state_or_region")
+                        or (result.get("accuracy_radius_km") or 9999.0) >= 200.0
+                    )
+                )
+                if needs_fallback:
+                    fb = self._fetch_free_ip_fallback(normalized_ip)
+                    if fb is not None and (fb.get("city") or fb.get("state_or_region")):
+                        result = {
+                            **result,
+                            **{k: v for k, v in fb.items() if v is not None},
+                            "source": "ip_geolocation",
+                        }
+                        outcome = "found"
 
             prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
             self._last_client_ip_class = ip_class
@@ -646,6 +785,7 @@ def resolve_request_location_with_diagnostics(
     manager: GeoIPDatabaseManager | None = None,
     trust_cf_connecting_ip: bool = False,
     trusted_proxy_hops: int = 0,
+    allow_external_fallback: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract trusted client IP from request and return `(location_record, safe_diagnostics)`."""
     mgr = manager or get_geoip_manager()
@@ -659,7 +799,10 @@ def resolve_request_location_with_diagnostics(
         diag["client_ip_class"] = ip_class
         diag["ip_extraction_source"] = ip_source
         return record, diag
-    record, diag = mgr.lookup_ip_with_diagnostics(norm_ip)
+    record, diag = mgr.lookup_ip_with_diagnostics(
+        norm_ip,
+        allow_external_fallback=allow_external_fallback,
+    )
     diag["ip_extraction_source"] = ip_source
     return record, diag
 

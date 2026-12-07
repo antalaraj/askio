@@ -85,14 +85,68 @@ describe('Askio UI components', () => {
     );
 
     const badgeBtn = screen.getByRole('button', { name: 'Approximate location info' });
-    expect(badgeBtn).toHaveTextContent('Ahmedabad');
+    expect(badgeBtn).toHaveTextContent('Ahmedabad, Gujarat');
     fireEvent.click(badgeBtn);
-    expect(screen.getByText('Approximate location')).toBeInTheDocument();
+    expect(screen.getByText('Approximate city')).toBeInTheDocument();
     expect(screen.getByText('Detected city: Ahmedabad')).toBeInTheDocument();
     expect(screen.getByText(/~±20 km approximate radius/)).toBeInTheDocument();
     expect(screen.getByText(/GeoLite2 data created by MaxMind/)).toBeInTheDocument();
     expect(screen.queryByText(/Auto-detect my location/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/exact location/i)).not.toBeInTheDocument();
+
+    // Broad area-level estimate -> Near Ahmedabad
+    rerender(
+      <ChatHeader
+        onToggleSidebar={vi.fn()}
+        isSidebarOpen={false}
+        onNewChat={vi.fn()}
+        backendHealth={{ status: 'healthy' }}
+        activeTitle="Weather Check"
+        locationInfo={{
+          location: {
+            country: 'India',
+            country_code: 'IN',
+            state_or_region: 'Gujarat',
+            city: 'Ahmedabad',
+            accuracy_radius_km: 200,
+            source: 'ip_geolocation',
+            confidence: 'low'
+          }
+        }}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        hasMessages={false}
+      />
+    );
+    expect(badgeBtn).toHaveTextContent('Near Ahmedabad');
+    expect(screen.getByText('Approximate area')).toBeInTheDocument();
+
+    // Region-only -> Gujarat region
+    rerender(
+      <ChatHeader
+        onToggleSidebar={vi.fn()}
+        isSidebarOpen={false}
+        onNewChat={vi.fn()}
+        backendHealth={{ status: 'healthy' }}
+        activeTitle="Weather Check"
+        locationInfo={{
+          location: {
+            country: 'India',
+            country_code: 'IN',
+            state_or_region: 'Gujarat',
+            city: null,
+            accuracy_radius_km: 300,
+            source: 'ip_geolocation',
+            confidence: 'low'
+          }
+        }}
+        theme="dark"
+        onToggleTheme={vi.fn()}
+        hasMessages={false}
+      />
+    );
+    expect(badgeBtn).toHaveTextContent('Gujarat region');
+    expect(screen.getByText('Approximate region')).toBeInTheDocument();
 
     rerender(
       <ChatHeader

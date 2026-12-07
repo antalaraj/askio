@@ -45,11 +45,25 @@ export default function ChatHeader({
       (loc.city || loc.state_or_region || loc.country)
   );
   const isCityLevel = Boolean(hasApproxLocation && loc?.city);
+  const isVerifiedCity = Boolean(
+    isCityLevel &&
+      (loc?.confidence === 'medium' ||
+        (typeof loc?.accuracy_radius_km === 'number' && loc.accuracy_radius_km <= 50))
+  );
+  const isAreaEstimate = Boolean(isCityLevel && !isVerifiedCity);
   const isRegionLevel = Boolean(hasApproxLocation && !loc?.city && loc?.state_or_region);
   const isCountryOnly = Boolean(
     hasApproxLocation && !loc?.city && !loc?.state_or_region && loc?.country
   );
-  const pillText = loc?.city || loc?.state_or_region || loc?.country || 'Location unavailable';
+  const pillText = isVerifiedCity
+    ? loc?.state_or_region && loc.state_or_region.toLowerCase() !== loc.city.toLowerCase()
+      ? `${loc.city}, ${loc.state_or_region}`
+      : loc.city
+    : isAreaEstimate
+      ? `Near ${loc.city}`
+      : isRegionLevel
+        ? `${loc.state_or_region} region`
+        : loc?.country || 'Location unavailable';
   const [isInfoOpen, setIsInfoOpen] = useState(false);
   const popoverRef = useRef(null);
 
@@ -88,15 +102,19 @@ export default function ChatHeader({
       ? 'Approximate country'
       : isRegionLevel
         ? 'Approximate region'
-        : 'Approximate location';
+        : isAreaEstimate
+          ? 'Approximate area'
+          : 'Approximate city';
 
-  const headingText = isCityLevel
+  const headingText = isVerifiedCity
     ? `Detected city: ${loc.city}`
-    : isRegionLevel
-      ? `Detected region: ${loc.state_or_region}`
-      : isCountryOnly
-        ? `Detected country: ${loc.country}`
-        : pillText;
+    : isAreaEstimate
+      ? `Near ${loc.city}`
+      : isRegionLevel
+        ? `Detected region: ${loc.state_or_region}`
+        : isCountryOnly
+          ? `Detected country: ${loc.country}`
+          : pillText;
 
   const radiusStr =
     typeof loc?.accuracy_radius_km === 'number' && Number.isFinite(loc.accuracy_radius_km)
