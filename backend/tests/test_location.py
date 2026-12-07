@@ -1013,6 +1013,53 @@ def test_cloudflare_connecting_ip_proxy_verification_and_spoofing(tmp_path, capl
             assert r_missing_cf["geoip"]["ip_extraction_source"] == "proxy_fix"
             assert r_missing_cf["geoip"]["client_ip_class"] == "private_or_reserved"
 
+            # 3f. Forged CF-Ray with private-only or missing X-Forwarded-For -> CF-Connecting-IP rejected
+            for bad_xff in ("", "10.226.90.65, 192.168.1.5"):
+                r_forged_ray = cf_client.get(
+                    "/api/health",
+                    headers={
+                        "CF-Connecting-IP": "49.36.10.25",
+                        "CF-Ray": "forged-ray-id",
+                        "X-Forwarded-For": bad_xff,
+                    },
+                    environ_base={"REMOTE_ADDR": "10.28.242.133"},
+                ).get_json()
+                assert r_forged_ray["location"]["source"] == "unavailable"
+                assert r_forged_ray["geoip"]["ip_extraction_source"] == "proxy_fix"
+
+            # 3g. Malformed CF-Connecting-IP, malformed XFF, and whitespace CF-Ray -> rejected safely
+            r_malformed_cf = cf_client.get(
+                "/api/health",
+                headers={
+                    "CF-Connecting-IP": "not-an-ip",
+                    "CF-Ray": "8f1234567890abcd-BOM",
+                    "X-Forwarded-For": "49.36.10.25, 10.226.90.65",
+                },
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            ).get_json()
+            assert r_malformed_cf["location"]["source"] == "unavailable"
+            assert r_malformed_cf["geoip"]["client_ip_class"] == "invalid"
+
+            r_ws_ray = cf_client.get(
+                "/api/health",
+                headers={
+                    "CF-Connecting-IP": "49.36.10.25",
+                    "CF-Ray": "   ",
+                    "X-Forwarded-For": "bad-ip, 10.226.90.65",
+                },
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            ).get_json()
+            assert r_ws_ray["location"]["source"] == "unavailable"
+            assert r_ws_ray["geoip"]["ip_extraction_source"] == "proxy_fix"
+
+            # 3h. Internal/private network caller with no forwarding headers -> unavailable
+            r_internal = cf_client.get(
+                "/api/health",
+                environ_base={"REMOTE_ADDR": "10.28.242.133"},
+            ).get_json()
+            assert r_internal["location"]["source"] == "unavailable"
+            assert r_internal["geoip"]["client_ip_class"] == "private_or_reserved"
+
         for sensitive in ("49.36.10.25", "103.21.124.8", "172.71.195.123", "10.226.90.65", "10.28.242.133"):
             assert sensitive not in caplog.text
     finally:
