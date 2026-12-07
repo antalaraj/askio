@@ -26,6 +26,8 @@ def _current_location_and_diag() -> tuple[dict, dict]:
     return resolve_request_location_with_diagnostics(
         request,
         manager=current_app.extensions.get("geoip_manager"),
+        trust_cf_connecting_ip=bool(current_app.config.get("TRUST_CF_CONNECTING_IP", False)),
+        trusted_proxy_hops=int(current_app.config.get("EFFECTIVE_TRUSTED_PROXY_COUNT", 0)),
     )
 
 
@@ -84,6 +86,8 @@ def health_check():
                 "database_expired": bool(mgr_status["database_expired"]),
                 "database_available": bool(mgr_status["database_available"]),
                 "trusted_proxy_hops": trusted_proxy_hops,
+                "trust_cf_connecting_ip": bool(current_app.config.get("TRUST_CF_CONNECTING_IP", False)),
+                "ip_extraction_source": location_diag.get("ip_extraction_source", "proxy_fix"),
                 "client_ip_class": location_diag["client_ip_class"],
                 "lookup_outcome": location_diag["lookup_outcome"],
             },
