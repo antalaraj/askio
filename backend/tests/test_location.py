@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from mmdb_test_helper import build_synthetic_geolite2_city_mmdb
@@ -29,6 +31,7 @@ from services.geoip_updater import (
 from services.location_service import (
     GeoIPDatabaseManager,
     build_location_record,
+    classify_client_ip,
     hash_ip_cache_key,
     normalize_public_ip,
 )
@@ -709,3 +712,165 @@ def test_ephemeral_startup_initialization_fresh_skip_cooldown_and_multiworker_lo
         assert all(r.ok and r.skipped and r.reason in ("in_progress", "fresh") for r in other_results)
     finally:
         race_mgr.close()
+
+
+def test_safe_geoip_diagnostics_readiness_ip_classification_and_privacy(tmp_path, caplog):
+    """
+    Verify safe GeoIP diagnostics:
+    - Readiness booleans for missing DB, present-but-uninitialized/corrupt DB, and loaded DB
+    - Client IP classification (`public`, `private_or_reserved`, `invalid`, `missing`)
+    - Lookup outcomes (`found`, `not_found`, `skipped_no_reader`, `invalid_client_ip`)
+    - `/api/health` geoip readiness block + updater logs without leaking secrets, paths, or IPs
+    """
+    # 1. Direct IP classification checks
+    assert classify_client_ip("49.36.10.25") == ("49.36.10.25", "public")
+    assert classify_client_ip("10.28.242.133") == (None, "private_or_reserved")
+    assert classify_client_ip("127.0.0.1") == (None, "private_or_reserved")
+    assert classify_client_ip("not-an-ip") == (None, "invalid")
+    assert classify_client_ip("") == (None, "missing")
+    assert classify_client_ip(None) == (None, "missing")
+
+    # 2. Missing database readiness & lookup outcome
+    missing_path = tmp_path / "missing" / "GeoLite2-City.mmdb"
+    missing_mgr = GeoIPDatabaseManager(missing_path)
+    try:
+        st_missing = missing_mgr.status()
+        assert st_missing["db_present"] is False
+        assert st_missing["db_loaded"] is False
+        assert st_missing["reader_initialized"] is False
+        assert st_missing["database_expired"] is False
+        assert st_missing["database_available"] is False
+
+        rec, diag = missing_mgr.lookup_ip_with_diagnostics("49.36.10.25")
+        assert rec["source"] == "unavailable"
+        assert diag == {"client_ip_class": "public", "lookup_outcome": "skipped_no_reader"}
+    finally:
+        missing_mgr.close()
+
+    # 3. Database present on disk, reader NOT initialized (before lookup AND when corrupt)
+    valid_path = _write_test_mmdb(tmp_path / "GeoLite2-City.mmdb", _standard_indian_entries())
+    lazy_mgr = GeoIPDatabaseManager(valid_path)
+    try:
+        st_uninit = lazy_mgr.status(initialize=False)
+        assert st_uninit["db_present"] is True
+        assert st_uninit["db_loaded"] is False
+        assert st_uninit["reader_initialized"] is False
+        assert st_uninit["database_available"] is False
+
+        # Initialize via public IP hit & not-found public IP
+        rec_hit, diag_hit = lazy_mgr.lookup_ip_with_diagnostics("49.36.10.25")
+        assert rec_hit["city"] == "Ahmedabad"
+        assert diag_hit == {"client_ip_class": "public", "lookup_outcome": "found"}
+
+        st_ready = lazy_mgr.status()
+        assert st_ready["db_present"] is True
+        assert st_ready["db_loaded"] is True
+        assert st_ready["reader_initialized"] is True
+        assert st_ready["database_expired"] is False
+        assert st_ready["database_available"] is True
+
+        rec_miss, diag_miss = lazy_mgr.lookup_ip_with_diagnostics("8.8.8.8")
+        assert rec_miss["source"] == "unavailable"
+        assert diag_miss == {"client_ip_class": "public", "lookup_outcome": "not_found"}
+
+        rec_priv, diag_priv = lazy_mgr.lookup_ip_with_diagnostics("10.0.0.5")
+        assert rec_priv["source"] == "unavailable"
+        assert diag_priv == {"client_ip_class": "private_or_reserved", "lookup_outcome": "invalid_client_ip"}
+    finally:
+        lazy_mgr.close()
+
+    corrupt_path = tmp_path / "corrupt.mmdb"
+    corrupt_path.write_bytes(b"not-a-valid-mmdb")
+    corrupt_mgr = GeoIPDatabaseManager(corrupt_path)
+    try:
+        st_corrupt = corrupt_mgr.status()
+        assert st_corrupt["db_present"] is True
+        assert st_corrupt["db_loaded"] is False
+        assert st_corrupt["reader_initialized"] is False
+        assert st_corrupt["database_available"] is False
+    finally:
+        corrupt_mgr.close()
+
+    # 4. /api/health geoip readiness block & zero sensitive info in response/logs
+    caplog.clear()
+    secret_key = "super_secret_maxmind_key_999"
+    public_test_ip = "49.36.10.25"
+    private_proxy_ip = "10.28.242.133"
+    app = create_app({"TESTING": True, "GEOIP_MANAGER": GeoIPDatabaseManager(valid_path), "TRUSTED_PROXY_COUNT": 1})
+    try:
+        client = app.test_client()
+        with caplog.at_level("INFO"):
+            resp_pub = client.get(
+                "/api/health",
+                headers={"X-Forwarded-For": public_test_ip},
+                environ_base={"REMOTE_ADDR": private_proxy_ip},
+            )
+            assert resp_pub.status_code == 200
+            body_pub = resp_pub.get_json()
+            assert body_pub["geoip"] == {
+                "db_present": True,
+                "db_loaded": True,
+                "reader_initialized": True,
+                "database_expired": False,
+                "database_available": True,
+                "trusted_proxy_hops": 1,
+                "client_ip_class": "public",
+                "lookup_outcome": "found",
+            }
+            # Ensure no paths, raw IPs, or secrets appear anywhere in /api/health JSON
+            serialized = str(body_pub)
+            assert str(valid_path) not in serialized
+            assert public_test_ip not in serialized
+            assert private_proxy_ip not in serialized
+
+            resp_priv = client.get(
+                "/api/health",
+                headers={"X-Forwarded-For": private_proxy_ip},
+                environ_base={"REMOTE_ADDR": "127.0.0.1"},
+            )
+            assert resp_priv.status_code == 200
+            assert resp_priv.get_json()["geoip"]["client_ip_class"] == "private_or_reserved"
+            assert resp_priv.get_json()["geoip"]["lookup_outcome"] == "invalid_client_ip"
+
+            # Verify updater logs distinguish HTTP 401 and timeout cleanly without leaking secrets
+            def _auth_fail_client(*_args, **_kwargs):
+                c = MagicMock()
+                c.get.return_value = MagicMock(status_code=401, text="Unauthorized")
+                c.__enter__.return_value = c
+                c.__exit__.return_value = False
+                return c
+
+            with patch("services.geoip_updater.httpx.Client", side_effect=_auth_fail_client):
+                r_401 = update_geolite2_database(
+                    target_path=tmp_path / "dl" / "GeoLite2-City.mmdb",
+                    account_id="acct-123",
+                    license_key=secret_key,
+                )
+                assert r_401.ok is False
+                assert r_401.reason == "http_401"
+
+            def _timeout_client(*_args, **_kwargs):
+                c = MagicMock()
+                c.get.side_effect = httpx.ReadTimeout("timed out")
+                c.__enter__.return_value = c
+                c.__exit__.return_value = False
+                return c
+
+            with patch("services.geoip_updater.httpx.Client", side_effect=_timeout_client):
+                r_to = update_geolite2_database(
+                    target_path=tmp_path / "dl" / "GeoLite2-City.mmdb",
+                    account_id="acct-123",
+                    license_key=secret_key,
+                )
+                assert r_to.ok is False
+                assert r_to.reason == "timeout"
+
+        log_text = caplog.text
+        assert secret_key not in log_text
+        assert "acct-123" not in log_text
+        assert public_test_ip not in log_text
+        assert private_proxy_ip not in log_text
+        assert "HTTP authentication failure (401)" in log_text
+        assert "HTTP request timeout" in log_text
+    finally:
+        app.extensions["geoip_manager"].close()

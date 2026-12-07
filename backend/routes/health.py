@@ -7,7 +7,8 @@ from core.errors import RateLimitExceededError
 from services.code_executor_service import is_python_execution_enabled
 from services.location_service import (
     extract_rate_limit_key,
-    resolve_request_location,
+    get_geoip_manager,
+    resolve_request_location_with_diagnostics,
 )
 
 health_bp = Blueprint("health", __name__)
@@ -17,11 +18,20 @@ def _client_ip() -> str:
     return extract_rate_limit_key(request)
 
 
-def _current_location() -> dict:
+def _current_location_and_diag() -> tuple[dict, dict]:
     ctx = getattr(g, "location_context", None)
-    if isinstance(ctx, dict):
-        return ctx
-    return resolve_request_location(request, manager=current_app.extensions.get("geoip_manager"))
+    diag = getattr(g, "location_diagnostics", None)
+    if isinstance(ctx, dict) and isinstance(diag, dict):
+        return ctx, diag
+    return resolve_request_location_with_diagnostics(
+        request,
+        manager=current_app.extensions.get("geoip_manager"),
+    )
+
+
+def _current_location() -> dict:
+    ctx, _ = _current_location_and_diag()
+    return ctx
 
 
 def _apply_rate_limit() -> None:
@@ -48,6 +58,13 @@ def health_check():
     if python_enabled:
         tools_enabled.insert(2, "execute_python")
 
+    location_ctx, location_diag = _current_location_and_diag()
+    manager = current_app.extensions.get("geoip_manager") or get_geoip_manager()
+    mgr_status = manager.status()
+    trusted_proxy_hops = int(
+        current_app.config.get("EFFECTIVE_TRUSTED_PROXY_COUNT", settings.trusted_proxy_count)
+    )
+
     return jsonify(
         {
             "status": "healthy",
@@ -59,7 +76,17 @@ def health_check():
             "tools_enabled": tools_enabled,
             "env": current_app.config.get("ASKIO_ENV", settings.flask_env),
             "metrics": GLOBAL_USAGE_TRACKER.snapshot(),
-            "location": _current_location(),
+            "location": location_ctx,
+            "geoip": {
+                "db_present": bool(mgr_status["db_present"]),
+                "db_loaded": bool(mgr_status["db_loaded"]),
+                "reader_initialized": bool(mgr_status["reader_initialized"]),
+                "database_expired": bool(mgr_status["database_expired"]),
+                "database_available": bool(mgr_status["database_available"]),
+                "trusted_proxy_hops": trusted_proxy_hops,
+                "client_ip_class": location_diag["client_ip_class"],
+                "lookup_outcome": location_diag["lookup_outcome"],
+            },
         }
     ), 200
 

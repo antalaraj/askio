@@ -68,23 +68,22 @@ def _is_valid_coords(lat: Any, lon: Any) -> bool:
     return True
 
 
-def normalize_public_ip(raw_ip: str | None) -> str | None:
+def classify_client_ip(raw_ip: str | None) -> tuple[str | None, str]:
     """
-    Validate and normalize an IPv4 or IPv6 address for GeoLite2 lookup.
-    Rejects malformed, loopback, private, CGNAT, link-local, multicast,
-    documentation/test-net, reserved, and unspecified addresses.
+    Validate, normalize, and classify a candidate client IP strictly without logging raw values.
+    Returns `(normalized_public_ip, classification)` where classification is one of:
+    `public`, `private_or_reserved`, `invalid`, `missing`.
     """
     text = (raw_ip or "").strip()
-    if not text or len(text) > 64:
-        return None
-    # Reject zone-indexed link-local or comma-injected multi-value strings
-    if "," in text or "%" in text:
-        return None
+    if not text:
+        return None, "missing"
+    if len(text) > 64 or "," in text or "%" in text:
+        return None, "invalid"
 
     try:
         addr: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(text)
     except ValueError:
-        return None
+        return None, "invalid"
 
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
@@ -98,15 +97,25 @@ def normalize_public_ip(raw_ip: str | None) -> str | None:
         or addr.is_unspecified
         or not addr.is_global
     ):
-        return None
+        return None, "private_or_reserved"
 
     if isinstance(addr, ipaddress.IPv4Address):
         if addr in _CGNAT_V4_NETWORK or any(addr in net for net in _TEST_NETS_V4):
-            return None
+            return None, "private_or_reserved"
     elif addr in _BENCHMARK_NET_V6:
-        return None
+        return None, "private_or_reserved"
 
-    return addr.compressed
+    return addr.compressed, "public"
+
+
+def normalize_public_ip(raw_ip: str | None) -> str | None:
+    """
+    Validate and normalize an IPv4 or IPv6 address for GeoLite2 lookup.
+    Rejects malformed, loopback, private, CGNAT, link-local, multicast,
+    documentation/test-net, reserved, and unspecified addresses.
+    """
+    normalized, _ = classify_client_ip(raw_ip)
+    return normalized
 
 
 def normalize_peer_ip(raw_ip: str | None) -> str | None:
@@ -123,13 +132,24 @@ def normalize_peer_ip(raw_ip: str | None) -> str | None:
         return None
 
 
+def extract_trusted_client_ip_with_class(flask_request: Request) -> tuple[str | None, str]:
+    """
+    Extract normalized public client IP strictly from Flask `request.remote_addr`
+    and return `(normalized_ip, classification)`.
+    Proxy headers are honored ONLY via Werkzeug ProxyFix when TRUSTED_PROXY_COUNT > 0.
+    Never reads raw X-Forwarded-For or user-supplied IP parameters.
+    """
+    return classify_client_ip(flask_request.remote_addr)
+
+
 def extract_trusted_client_ip(flask_request: Request) -> str | None:
     """
     Extract normalized public client IP strictly from Flask `request.remote_addr`.
     Proxy headers are honored ONLY via Werkzeug ProxyFix when TRUSTED_PROXY_COUNT > 0.
     Never reads raw X-Forwarded-For or user-supplied IP parameters.
     """
-    return normalize_public_ip(flask_request.remote_addr)
+    normalized, _ = extract_trusted_client_ip_with_class(flask_request)
+    return normalized
 
 
 def extract_rate_limit_key(flask_request: Request) -> str:
@@ -301,6 +321,8 @@ class GeoIPDatabaseManager:
         self._generation = 0
         self._last_warned_missing_path: str | None = None
         self._last_warned_expired_gen = -1
+        self._last_client_ip_class: str | None = None
+        self._last_lookup_outcome: str | None = None
         # Cache keyed by (generation, hmac_digest) -> (monotonic_ts, canonical_record)
         self._cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
 
@@ -358,7 +380,7 @@ class GeoIPDatabaseManager:
             new_reader = geoip2.database.Reader(str(path), mode=_READER_MODE)
             _ = new_reader.metadata()
         except Exception as exc:
-            logger.warning("Failed to load GeoLite2-City database '%s': %s", path.name, type(exc).__name__)
+            logger.warning("Failed to load GeoLite2-City database: %s", type(exc).__name__)
             return False
 
         old_reader = self._reader
@@ -368,6 +390,7 @@ class GeoIPDatabaseManager:
         self._generation += 1
         self._cache.clear()
         self._last_warned_missing_path = None
+        logger.info("GeoLite2-City reader initialized (generation=%d).", self._generation)
         if old_reader is not None:
             try:
                 old_reader.close()
@@ -428,28 +451,71 @@ class GeoIPDatabaseManager:
 
         return self._reader, is_expired, self._generation, ttl_s, reject_expired
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, initialize: bool = True) -> dict[str, Any]:
+        """Return safe GeoLite2 readiness booleans and counts without paths, IPs, or secrets."""
         with self._lock:
-            reader, is_expired, gen, _, _ = self._ensure_reader()
+            path, max_age_days, _, reject_expired = self._resolve_config()
+            db_present = path.is_file()
+            if initialize:
+                reader, is_expired, gen, _, _ = self._ensure_reader()
+            else:
+                reader = self._reader
+                gen = self._generation
+                is_expired = False
+                if reader is not None:
+                    meta = reader.metadata()
+                    build_epoch_val = getattr(meta, "build_epoch", 0) or 0
+                    if build_epoch_val > 0:
+                        is_expired = max(0.0, time.time() - float(build_epoch_val)) > (max_age_days * 86400.0)
             build_epoch = getattr(reader.metadata(), "build_epoch", None) if reader is not None else None
+            db_loaded = reader is not None
+            reader_initialized = reader is not None
+            database_available = db_loaded and not (is_expired and reject_expired)
             return {
-                "available": reader is not None,
+                "db_present": db_present,
+                "db_loaded": db_loaded,
+                "reader_initialized": reader_initialized,
+                "database_expired": is_expired,
+                "database_available": database_available,
+                "available": database_available,
                 "generation": gen,
                 "build_epoch": build_epoch,
                 "is_expired": is_expired,
                 "cache_entries": len(self._cache),
+                "last_client_ip_class": self._last_client_ip_class,
+                "last_lookup_outcome": self._last_lookup_outcome,
             }
 
-    def lookup_ip(self, raw_ip: str | None) -> dict[str, Any]:
-        """Resolve a validated public IPv4/IPv6 address using the local GeoLite2-City database."""
-        normalized_ip = normalize_public_ip(raw_ip)
+    def lookup_ip_with_diagnostics(self, raw_ip: str | None) -> tuple[dict[str, Any], dict[str, str]]:
+        """
+        Resolve a validated public IPv4/IPv6 address and return `(record, safe_diagnostics)`.
+        Never logs raw IP addresses or forwarded headers.
+        """
+        normalized_ip, ip_class = classify_client_ip(raw_ip)
         if not normalized_ip:
-            return build_location_record(source="unavailable")
+            with self._lock:
+                prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
+                self._last_client_ip_class = ip_class
+                self._last_lookup_outcome = "invalid_client_ip"
+                if prev_pair != (ip_class, "invalid_client_ip"):
+                    logger.info("GeoIP lookup skipped: client_ip_class=%s outcome=invalid_client_ip", ip_class)
+            return (
+                build_location_record(source="unavailable"),
+                {"client_ip_class": ip_class, "lookup_outcome": "invalid_client_ip"},
+            )
 
         with self._lock:
             reader, is_expired, gen, ttl_s, reject_expired = self._ensure_reader()
             if reader is None or (is_expired and reject_expired):
-                return build_location_record(source="unavailable")
+                prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
+                self._last_client_ip_class = ip_class
+                self._last_lookup_outcome = "skipped_no_reader"
+                if prev_pair != (ip_class, "skipped_no_reader"):
+                    logger.info("GeoIP lookup skipped: client_ip_class=%s outcome=skipped_no_reader", ip_class)
+                return (
+                    build_location_record(source="unavailable"),
+                    {"client_ip_class": ip_class, "lookup_outcome": "skipped_no_reader"},
+                )
 
             digest = hash_ip_cache_key(normalized_ip)
             cache_key = (gen, digest)
@@ -458,18 +524,30 @@ class GeoIPDatabaseManager:
             if ttl_s > 0:
                 cached = self._cache.get(cache_key)
                 if cached and (now_mono - cached[0]) < ttl_s:
-                    return dict(cached[1])
+                    outcome = "found" if cached[1].get("source") == "ip_geolocation" else "not_found"
+                    self._last_client_ip_class = ip_class
+                    self._last_lookup_outcome = outcome
+                    return dict(cached[1]), {"client_ip_class": ip_class, "lookup_outcome": outcome}
 
             try:
                 city_record = reader.city(normalized_ip)
                 result = _extract_geolite2_fields(city_record, is_expired=is_expired)
+                outcome = "found" if result.get("source") == "ip_geolocation" else "not_found"
             except geoip2.errors.AddressNotFoundError:
                 result = build_location_record(source="unavailable")
+                outcome = "not_found"
             except (ValueError, OSError, maxminddb.InvalidDatabaseError) as exc:
                 logger.warning("GeoLite2 lookup error: %s", type(exc).__name__)
                 result = build_location_record(source="unavailable")
+                outcome = "lookup_error"
 
-            if ttl_s > 0:
+            prev_pair = (self._last_client_ip_class, self._last_lookup_outcome)
+            self._last_client_ip_class = ip_class
+            self._last_lookup_outcome = outcome
+            if prev_pair != (ip_class, outcome):
+                logger.info("GeoIP lookup completed: client_ip_class=%s outcome=%s", ip_class, outcome)
+
+            if ttl_s > 0 and outcome != "lookup_error":
                 if len(self._cache) >= MAX_IP_CACHE_ENTRIES:
                     expired_keys = [
                         k for k, (ts, _) in self._cache.items() if (now_mono - ts) >= ttl_s or k[0] != gen
@@ -480,7 +558,12 @@ class GeoIPDatabaseManager:
                         self._cache.clear()
                 self._cache[cache_key] = (now_mono, result)
 
-            return dict(result)
+            return dict(result), {"client_ip_class": ip_class, "lookup_outcome": outcome}
+
+    def lookup_ip(self, raw_ip: str | None) -> dict[str, Any]:
+        """Resolve a validated public IPv4/IPv6 address using the local GeoLite2-City database."""
+        result, _ = self.lookup_ip_with_diagnostics(raw_ip)
+        return result
 
 
 _DEFAULT_MANAGER_LOCK = threading.Lock()
@@ -518,11 +601,21 @@ def lookup_ip_location(
     return mgr.lookup_ip(client_ip)
 
 
+def resolve_request_location_with_diagnostics(
+    flask_request: Request,
+    *,
+    manager: GeoIPDatabaseManager | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Extract trusted client IP from request and return `(location_record, safe_diagnostics)`."""
+    mgr = manager or get_geoip_manager()
+    return mgr.lookup_ip_with_diagnostics(flask_request.remote_addr)
+
+
 def resolve_request_location(
     flask_request: Request,
     *,
     manager: GeoIPDatabaseManager | None = None,
 ) -> dict[str, Any]:
     """Extract trusted client IP from request and resolve canonical approximate location."""
-    trusted_ip = extract_trusted_client_ip(flask_request)
-    return lookup_ip_location(trusted_ip, manager=manager)
+    record, _ = resolve_request_location_with_diagnostics(flask_request, manager=manager)
+    return record
