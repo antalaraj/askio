@@ -240,20 +240,35 @@ def update_geolite2_database(
     try:
         with httpx.Client(auth=(resolved_account, resolved_key), follow_redirects=True, timeout=timeout_s) as client:
             sha_resp = client.get(GEOLITE2_CITY_SHA256_URL)
+            if sha_resp.status_code in (401, 403):
+                logger.warning("GeoLite2 download failed: HTTP authentication failure (%d).", sha_resp.status_code)
+                return _fail(
+                    f"MaxMind authentication failed (HTTP {sha_resp.status_code}).",
+                    reason=f"http_{sha_resp.status_code}",
+                )
             if sha_resp.status_code != 200:
+                logger.warning("GeoLite2 checksum download failed (HTTP %d).", sha_resp.status_code)
                 return _fail(
                     f"MaxMind checksum download failed (HTTP {sha_resp.status_code}).",
                     reason=f"http_{sha_resp.status_code}",
                 )
             sha_tokens = sha_resp.text.strip().split()
             if not sha_tokens or len(sha_tokens[0]) != 64:
+                logger.warning("GeoLite2 SHA-256 checksum response was malformed.")
                 return _fail("MaxMind checksum response was malformed.", reason="bad_checksum_response")
             expected_sha256 = sha_tokens[0].lower()
 
             hasher = hashlib.sha256()
             total_bytes = 0
             with client.stream("GET", GEOLITE2_CITY_DOWNLOAD_URL) as resp:
+                if resp.status_code in (401, 403):
+                    logger.warning("GeoLite2 archive download failed: HTTP authentication failure (%d).", resp.status_code)
+                    return _fail(
+                        f"MaxMind authentication failed (HTTP {resp.status_code}).",
+                        reason=f"http_{resp.status_code}",
+                    )
                 if resp.status_code != 200:
+                    logger.warning("GeoLite2 archive download failed (HTTP %d).", resp.status_code)
                     return _fail(
                         f"MaxMind archive download failed (HTTP {resp.status_code}).",
                         reason=f"http_{resp.status_code}",
@@ -262,44 +277,53 @@ def update_geolite2_database(
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         total_bytes += len(chunk)
                         if total_bytes > MAX_DOWNLOAD_BYTES:
+                            logger.warning("GeoLite2 download failed: archive exceeded max size.")
                             return _fail("Downloaded GeoLite2 archive exceeded size limit.", reason="oversized")
                         hasher.update(chunk)
                         out_f.write(chunk)
 
+        logger.info("GeoLite2-City archive download completed (%d bytes).", total_bytes)
         if hasher.hexdigest().lower() != expected_sha256:
+            logger.warning("GeoLite2 SHA-256 verification failed.")
             return _fail("GeoLite2 archive SHA-256 checksum verification failed.", reason="checksum_mismatch")
 
         extracted = False
-        with tarfile.open(tmp_archive, "r:gz") as tar:
-            for member in tar.getmembers():
-                if not member.isfile():
-                    continue
-                if Path(member.name).name == "GeoLite2-City.mmdb":
-                    file_obj = tar.extractfile(member)
-                    if file_obj is None:
+        try:
+            with tarfile.open(tmp_archive, "r:gz") as tar:
+                for member in tar.getmembers():
+                    if not member.isfile():
                         continue
-                    with file_obj, tmp_mmdb.open("wb") as dst:
-                        while True:
-                            buf = file_obj.read(65536)
-                            if not buf:
-                                break
-                            dst.write(buf)
-                    extracted = True
-                    break
+                    if Path(member.name).name == "GeoLite2-City.mmdb":
+                        file_obj = tar.extractfile(member)
+                        if file_obj is None:
+                            continue
+                        with file_obj, tmp_mmdb.open("wb") as dst:
+                            while True:
+                                buf = file_obj.read(65536)
+                                if not buf:
+                                    break
+                                dst.write(buf)
+                        extracted = True
+                        break
+        except (tarfile.TarError, OSError) as exc:
+            logger.warning("GeoLite2 archive extraction failed (%s).", type(exc).__name__)
+            return _fail(f"GeoLite2 extraction failed: {type(exc).__name__}", reason="extraction_error")
 
         if not extracted or not tmp_mmdb.exists() or tmp_mmdb.stat().st_size == 0:
+            logger.warning("GeoLite2 archive extraction failed: GeoLite2-City.mmdb missing.")
             return _fail("Archive did not contain a valid GeoLite2-City.mmdb file.", reason="missing_mmdb")
 
         valid_tmp, _ = is_valid_city_database(tmp_mmdb)
         if not valid_tmp:
+            logger.warning("GeoLite2 reader validation failed on downloaded database.")
             return _fail("Downloaded GeoLite2 database failed integrity validation.", reason="invalid_mmdb")
 
         os.replace(tmp_mmdb, resolved_target)
         _clear_attempt_failure(resolved_target)
         active_mgr = manager or get_geoip_manager()
-        active_mgr.reload()
+        reloaded = active_mgr.reload()
 
-        logger.info("GeoLite2-City database updated successfully at '%s'.", resolved_target.name)
+        logger.info("GeoLite2-City database initialized and ready (reader_loaded=%s).", reloaded)
         return GeoIPUpdateResult(
             ok=True,
             message="GeoLite2-City database updated cleanly.",
@@ -307,6 +331,9 @@ def update_geolite2_database(
             preserved_existing=False,
             reason="updated",
         )
+    except httpx.TimeoutException:
+        logger.warning("GeoLite2 download failed: HTTP request timeout; retaining existing database.")
+        return _fail("GeoLite2 download timed out.", reason="timeout")
     except Exception as exc:
         logger.warning("GeoLite2 database update failed (%s); retaining existing database.", type(exc).__name__)
         return _fail(f"GeoLite2 update error: {type(exc).__name__}", reason=type(exc).__name__)
@@ -341,6 +368,7 @@ def ensure_geolite2_database(
 
     is_fresh, has_valid_existing = is_database_fresh(resolved_target, update_interval_days=interval_days)
     if not force and is_fresh:
+        logger.info("GeoLite2-City database already present and fresh; skipping download.")
         return GeoIPUpdateResult(
             ok=True,
             message="GeoLite2-City database already present and fresh; skipping download.",

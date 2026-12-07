@@ -21,7 +21,7 @@ from routes.documents import documents_bp
 from routes.health import health_bp
 from security.auth import load_current_auth_context
 from services.geoip_updater import trigger_background_geolite2_ensure
-from services.location_service import resolve_request_location
+from services.location_service import resolve_request_location_with_diagnostics
 
 load_dotenv()
 configure_logging()
@@ -51,6 +51,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     except (TypeError, ValueError):
         proxy_hops = 0
     if 0 < proxy_hops <= MAX_TRUSTED_PROXIES:
+        flask_app.config["EFFECTIVE_TRUSTED_PROXY_COUNT"] = proxy_hops
         flask_app.wsgi_app = ProxyFix(  # type: ignore[method-assign]
             flask_app.wsgi_app,
             x_for=proxy_hops,
@@ -59,6 +60,8 @@ def create_app(test_config: dict | None = None) -> Flask:
             x_port=proxy_hops,
             x_prefix=proxy_hops,
         )
+    else:
+        flask_app.config["EFFECTIVE_TRUSTED_PROXY_COUNT"] = 0
 
     if flask_app.config.get("GEOIP_MANAGER") is not None:
         flask_app.extensions["geoip_manager"] = flask_app.config["GEOIP_MANAGER"]
@@ -108,10 +111,12 @@ def create_app(test_config: dict | None = None) -> Flask:
         g.request_started_at = time.perf_counter()
         load_current_auth_context()
         if request.path.startswith("/api/"):
-            g.location_context = resolve_request_location(
+            loc_record, loc_diag = resolve_request_location_with_diagnostics(
                 request,
                 manager=flask_app.extensions.get("geoip_manager"),
             )
+            g.location_context = loc_record
+            g.location_diagnostics = loc_diag
 
     @flask_app.after_request
     def add_security_headers(response):
